@@ -49,7 +49,7 @@ struct BLEDevice { static void init(const char*) {} static BLEClient* createClie
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.2.0"
+#define FW_VERSION "v1.2.1"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -3768,8 +3768,92 @@ static void tapVeh(int x, int y, bool first) {
 }
 
 // ---------- splash (logo) ----------
+// ---------- start-up clip (v1.2.1): the intro of the Jet Honda app v1.6.15, 160 x 120 at 12 fps, YCbCr 4:2:0, closed-loop 8 x 8 DCT video (intro_clip.h) shown at 2x ----------
 static uint32_t splashAt = 0;
-static uint32_t splashMs() { return firstRun ? 7000u : 2300u; }
+#ifndef UPD_BUILD
+#include "intro_clip.h"
+#define IC_MS ((uint32_t)INTRO_N * 1000u / INTRO_FPS)
+static const int16_t IC_CI[8][8] = {{1448, 1448, 1448, 1448, 1448, 1448, 1448, 1448}, {2009, 1703, 1138, 400, -400, -1138, -1703, -2009}, {1892, 784, -784, -1892, -1892, -784, 784, 1892}, {1703, -400, -2009, -1138, 1138, 2009, 400, -1703},
+                                    {1448, -1448, -1448, 1448, 1448, -1448, -1448, 1448}, {1138, -2009, 400, 1703, -1703, -400, 2009, -1138}, {784, -1892, 1892, -784, -784, 1892, -1892, 784}, {400, -1138, 1703, -2009, 2009, -1703, 1138, -400}};
+static const uint8_t IC_ZZ[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+static const uint8_t IC_QL[64] = {16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99};
+static const uint8_t IC_QC[64] = {17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+static uint8_t *icY = nullptr, *icCb = nullptr, *icCr = nullptr, *icLn = nullptr;   // the picture (Y 160 x 120, Cb / Cr 80 x 64) and the line cache of one band (12 rows x 320 x RGB); one malloc, freed when the logo is done
+static int icFrame = -1; static bool icOn = false; static uint32_t icPos;
+static inline uint32_t icBit() { uint32_t v = (pgm_read_byte(&INTRO_DATA[icPos >> 3]) >> (7 - (icPos & 7))) & 1u; icPos++; return v; }
+static uint32_t icBits(int n) { uint32_t v = 0; while (n-- > 0) v = (v << 1) | icBit(); return v; }
+static uint32_t icUe() { int z = 0; while (!icBit() && z < 24) z++; return (1u << z) - 1u + icBits(z); }        // Exp-Golomb
+static void icDecode(int fi) {                                   // one frame: the blocks that changed are added to the picture (skipped blocks cost one bit)
+  icPos = INTRO_OFF[fi] * 8u;
+  int sq = pgm_read_byte(&INTRO_Q[fi]);
+  for (int pl = 0; pl < 3; pl++) {
+    uint8_t* P = pl == 0 ? icY : (pl == 1 ? icCb : icCr);
+    const int pw = pl ? 80 : 160, nbx = pl ? 10 : 20, nby = pl ? 8 : 15;
+    const uint8_t* qb = pl ? IC_QC : IC_QL; const int s = pl ? (sq * INTRO_CQ + 8) >> 4 : sq;
+    int zq[64]; for (int i = 0; i < 64; i++) { int q = (qb[IC_ZZ[i]] * s + 8) >> 4; zq[i] = q < 1 ? 1 : (q > 255 ? 255 : q); }
+    for (int by = 0; by < nby; by++) for (int bx = 0; bx < nbx; bx++) {
+      if (!icBit()) continue;
+      int32_t F[64]; memset(F, 0, sizeof F); int pos = 0;
+      for (;;) {
+        uint32_t t = icUe(); if (!t) break;
+        pos += (int)t - 1; if (pos > 63) break;
+        bool neg = icBit(); int mag = (int)icUe() + 1;
+        F[IC_ZZ[pos]] = (neg ? -mag : mag) * zq[pos]; pos++;
+      }
+      int32_t T[64];
+      for (int y = 0; y < 8; y++) for (int v = 0; v < 8; v++) { int32_t a = 0; for (int u = 0; u < 8; u++) a += (int32_t)IC_CI[u][y] * F[u * 8 + v]; T[y * 8 + v] = (a + 2048) >> 12; }
+      uint8_t* d = P + by * 8 * pw + bx * 8;
+      for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+        int32_t a = 0; for (int v = 0; v < 8; v++) a += T[y * 8 + v] * (int32_t)IC_CI[v][x];
+        int r = d[y * pw + x] + ((a + 2048) >> 12); d[y * pw + x] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+      }
+    }
+  }
+}
+static inline uint8_t icC8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+static void icRow(int sy, uint8_t* o) {                          // source row -> RGB, twice as wide (horizontal bilinear, (a + 3b + 2) >> 2)
+  uint8_t t[160 * 3];
+  const uint8_t* yy = icY + sy * 160; const uint8_t* cb = icCb + (sy >> 1) * 80; const uint8_t* cr = icCr + (sy >> 1) * 80;
+  for (int x = 0; x < 160; x++) {
+    int Y = yy[x], u = cb[x >> 1] - 128, v = cr[x >> 1] - 128;
+    t[x * 3] = icC8(Y + ((91881 * v + 32768) >> 16)); t[x * 3 + 1] = icC8(Y - ((22554 * u + 46802 * v + 32768) >> 16)); t[x * 3 + 2] = icC8(Y + ((116130 * u + 32768) >> 16));
+  }
+  for (int x = 0; x < 160; x++) {
+    const uint8_t *l = t + (x ? x - 1 : 0) * 3, *c = t + x * 3, *r = t + (x < 159 ? x + 1 : 159) * 3;
+    for (int k = 0; k < 3; k++) { o[x * 6 + k] = (uint8_t)((l[k] + 3 * c[k] + 2) >> 2); o[x * 6 + 3 + k] = (uint8_t)((3 * c[k] + r[k] + 2) >> 2); }
+  }
+}
+static void icBlit() {                                           // the current picture at 2x (vertical bilinear too) into this band
+  const int j0 = (bandY0 >> 1) - 1, j1 = ((bandY1 - 1) >> 1) + 1;
+  for (int j = j0; j <= j1; j++) icRow(j < 0 ? 0 : (j > 119 ? 119 : j), icLn + (j - j0) * 960);
+  for (int y = bandY0; y < bandY1; y++) {
+    const int j = y >> 1; const uint8_t *a, *b; int wa, wb;
+    if (y & 1) { a = icLn + (j - j0) * 960; wa = 3; wb = 1; } else { a = icLn + (j - 1 - j0) * 960; wa = 1; wb = 3; }
+    b = a + 960;
+    uint16_t* d = rowPtr(y);
+    for (int x = 0; x < 320; x++) d[x] = C((uint8_t)((wa * a[x * 3] + wb * b[x * 3] + 2) >> 2), (uint8_t)((wa * a[x * 3 + 1] + wb * b[x * 3 + 1] + 2) >> 2), (uint8_t)((wa * a[x * 3 + 2] + wb * b[x * 3 + 2] + 2) >> 2));
+  }
+}
+static void icRestart() { if (!icY) return; memset(icY, 0, 160 * 120); memset(icCb, 128, 2 * 80 * 64); icFrame = -1; }
+static void icBegin() {                                          // no memory = the still logo as before
+  if (icY) return;
+  icY = (uint8_t*)malloc(160 * 120 + 2 * 80 * 64 + 12 * 960);
+  if (!icY) { icOn = false; return; }
+  icCb = icY + 160 * 120; icCr = icCb + 80 * 64; icLn = icCr + 80 * 64;
+  icRestart(); icOn = true;
+}
+static void icFree() { if (icY) free(icY); icY = icCb = icCr = icLn = nullptr; icOn = false; }
+static void icTick(uint32_t now) {                               // decode the frames that are due (a late loop catches up, 4 at a time)
+  if (!icY) return;
+  if (scr != PG_SPLASH) { icFree(); return; }
+  uint32_t el = now - splashAt; int want = (int)min<uint32_t>(el * INTRO_FPS / 1000u, (uint32_t)INTRO_N - 1u);
+  for (int n = 0; icFrame < want && n < 4; n++) { icDecode(++icFrame); redraw = true; }
+}
+#else
+static const bool icOn = false;
+#define IC_MS 0u
+#endif
+static uint32_t splashMs() { return icOn ? IC_MS + 350u : (firstRun ? 7000u : 2300u); }
 static void drawLogo() {                                       // 200 x 200 artwork at (60, 2)
   int y0 = max(2, bandY0), y1 = min(2 + LOGO_H, bandY1);
   for (int y = y0; y < y1; y++) {
@@ -3778,6 +3862,22 @@ static void drawLogo() {                                       // 200 x 200 artw
   }
 }
 static void drawSplash() {
+#ifndef UPD_BUILD
+  if (icOn) {
+    icBlit();
+    if (firstRun) {                                                // the language is not chosen yet: the tip in Thai and in English
+      frA(0, 206, SCR_W, 34, C(0, 0, 0), 165);
+      bool t0 = thai;
+      thai = true;  lab(S_FIRSTTIP, LB_BTNM, 160, 222, T.warn, AL_C);
+      thai = false; lab(S_FIRSTTIP, LB_TILE, 160, 236, T.dim, AL_C);
+      thai = t0;
+    } else if (uiNow - splashAt + 2200u > IC_MS) {
+      char t[40]; snprintf(t, sizeof t, "%s  %s", EN[S_SPLASHHINT], FW_VERSION);
+      txt(F_UM, t, 161, 227, C(0, 0, 0), AL_C); txt(F_UM, t, 160, 226, T.dim, AL_C);
+    }
+    return;
+  }
+#endif
   fillBand(0);
   drawLogo();
   if (firstRun) {                                  // the language is not chosen yet: show the tip in Thai and in English
@@ -4496,7 +4596,7 @@ static void handleTouch(int x, int y, bool first) {
   switch (scr) {
     case PG_SPLASH:
       if (!first) return;
-      if (firstRun) { invScreen = !invScreen; applyInvert(); splashAt = millis(); }
+      if (firstRun) { invScreen = !invScreen; applyInvert(); splashAt = millis(); icRestart(); }
       else nav(PG_DASH);
       return;
     case PG_DASH: tapDash(x, y, first); return;
@@ -4587,6 +4687,7 @@ void setup() {
   linkState = demoMode ? 0 : ((linkMode == 1 || selAddr[0]) ? 1 : 3);
   if (demoMode && !slotsCustom) autoSlots();
   tripReset(); peaksClear(pkD); logClear();
+  icBegin();
   scr = PG_SPLASH; splashAt = millis(); redraw = true; updateWants();
   xTaskCreatePinnedToCore(obdTask, "obd", 16384, nullptr, 1, nullptr, 0);   // BLE service discovery runs on this stack too
   xTaskCreatePinnedToCore(mfbTask, "mfb", 6144, nullptr, 1, nullptr, 1);     // the Jet Honda APP link while the car mode is on (the K-line mode serves it inside obdTask)
@@ -4604,6 +4705,7 @@ void loop() {
   if (uprotoAt && now - uprotoAt > 1500) { uprotoAt = 0; if (!demoMode) reconnectReq = true; }
   updLoop(now);
 
+  icTick(now);
   static uint32_t tSim = 0, tUI = 0, tGraph = 0; static int lastLs = -1;
   if (now - tSim >= 100) {
     float dt = (now - tSim) / 1000.0f; tSim = now;
@@ -4613,7 +4715,7 @@ void loop() {
     if (scr == PG_SPLASH && now - splashAt > splashMs()) { if (firstRun) savePrefs(); nav(PG_DASH); }
   }
   if (now - tGraph >= 1000) { tGraph = now; graphSample(); }
-  if (!screenOff && (redraw || now - tUI >= 33)) { tUI = now; redraw = false; renderFrame(); }
+  if (!screenOff && (redraw || now - tUI >= (icOn && scr == PG_SPLASH ? 80u : 33u))) { tUI = now; redraw = false; renderFrame(); }
   delay(1);
 }
 #endif
