@@ -1000,10 +1000,12 @@ static void klStore(const KlLive& o) {                               // the gaug
 // gauge in the K-line mode keeps its own hands off it, and shows what the app reads (a table 0x11 answer passing through).
 // Gauge data (no wire, any mode): SENSORS 0x20 (afr, oil temp, O2 volts, CRP volts), LIVE 0x21 (all live readings), LOG_GET 0x22 (the AFR / CRP log tables), and from v1.0.16 everything
 // else the screens show: PIDS 0x23 (all PIDs), TRIP 0x24 (trip, per-minute history, peaks), INFO 0x25 (link, settings, tiles, VIN / ECU / monitors), CODES 0x26 (DTCs + freeze frame), GRAPH 0x27.
-enum { MFB_PING = 1, MFB_WAKE = 2, MFB_TXRX = 3, MFB_SENSE = 4, MFB_FLIST = 0x13, MFB_SENSORS = 0x20, MFB_LIVE = 0x21, MFB_LOGGET = 0x22, MFB_PIDS = 0x23, MFB_TRIP = 0x24, MFB_INFO = 0x25, MFB_CODES = 0x26, MFB_GRAPH = 0x27 };
+enum { MFB_PING = 1, MFB_WAKE = 2, MFB_TXRX = 3, MFB_SENSE = 4, MFB_FLIST = 0x13, MFB_SENSORS = 0x20, MFB_LIVE = 0x21, MFB_LOGGET = 0x22, MFB_PIDS = 0x23, MFB_TRIP = 0x24, MFB_INFO = 0x25, MFB_CODES = 0x26, MFB_GRAPH = 0x27, MFB_BAUD = 0x28 };
 #define MFB_ID "JET SMART GAUGE " FW_VERSION
 static uint8_t mfbB[300]; static uint16_t mfbN = 0;
 static volatile uint32_t mfbAt = 0, mfbHold = 0, mfbSeenAt = 0, mfbFrames = 0; static volatile uint16_t mfbRn = 0; static volatile bool mfbSeen = false;
+static uint32_t mfbBaud = 115200;                                      // speed of the USB port right now: it always starts at 115200; the app may ask for a faster one (BAUD 0x28), a silent port goes back
+static void mfbSetBaud(uint32_t b) { if (b == mfbBaud) return; Serial.flush(); Serial.updateBaudRate(b); mfbBaud = b; }     // flush: the answer that is still on its way leaves at the old speed
 static SemaphoreHandle_t mfbMx = nullptr;                              // one reader of the USB port at a time (obdTask in the K-line mode, mfbTask otherwise)
 static bool mfbActive() { return linkMode == 1 && mfbSeen && (uint32_t)(millis() - mfbAt) < mfbHold; }     // the app has the K wire (K-line mode: the gauge keeps off it)
 static bool mfbLinked() { return mfbSeen && (uint32_t)(millis() - mfbSeenAt) < 8000; }                     // the app talked to the gauge within the last 8 s
@@ -1041,6 +1043,11 @@ static void mfbHandle(uint8_t type, const uint8_t* p, uint16_t n) {
       if (L) { mfbReply(type, 0, rx, (uint16_t)L); mfbWatch(rx, L); } else mfbReply(type, 1);
     } break;
     case MFB_FLIST: mfbReply(type, 0); break;                         // no file store on this gauge
+    case MFB_BAUD: {                                                  // BAUD: payload = speed (u32, little endian): 230400 / 460800 / 921600, or 115200 to go back. The answer still leaves at the old speed, then the port changes; the app does the same when it has read it
+      uint32_t b = n >= 4 ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) : 0;
+      if (b != 115200 && b != 230400 && b != 460800 && b != 921600) { mfbReply(type, 2); break; }
+      mfbReply(type, 0, p, 4); mfbSetBaud(b);
+    } break;
     case MFB_SENSORS: case MFB_LIVE: case MFB_LOGGET: case MFB_PIDS: case MFB_TRIP: case MFB_INFO: case MFB_CODES: case MFB_GRAPH: mfbSync(type, p, n); break;
     default: mfbReply(type, 2);                                       // files: not on this gauge
   }
@@ -1065,10 +1072,11 @@ static void mfbFeed(uint8_t v) { mfbParse(mfbB, mfbN, v); }
 static void mfbPoll() {
   bool lk = mfbMx && xSemaphoreTake(mfbMx, 0) == pdTRUE;
   if (mfbMx && !lk) return;                                           // the other task is serving the app right now
+  if (mfbBaud != 115200 && (uint32_t)(millis() - mfbSeenAt) > 2000) mfbSetBaud(115200);     // the app is gone (closed, crashed, cable pulled): back to the speed every start begins with
   while (Serial.available()) mfbFeed((uint8_t)Serial.read());
   if (lk) xSemaphoreGive(mfbMx);
 }
-static void mfbTask(void*) { for (;;) { if (linkMode != 1) mfbPoll(); vTaskDelay(2); } }       // car mode: obdTask is busy with the car, so the app link has its own little task
+static void mfbTask(void*) { for (;;) { if (linkMode != 1) mfbPoll(); vTaskDelay(1); } }       // car mode: obdTask is busy with the car, so the app link has its own little task
 
 static bool klConnect() {                                            // wake, ping, ECU id (the live table is accepted too): all within a few seconds, or the ECU goes back to sleep
   uint8_t r[44], p = 0x72, o[24];
