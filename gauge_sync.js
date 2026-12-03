@@ -4,7 +4,9 @@
 // reply: type|0x80, payload[0] = status (0 ok, 1 no ECU answer, 2 refused / bad request), then the data
 // Every decoder takes the reply payload WITHOUT the status byte (that is what parseFrames() gives you in .data).
 'use strict';
-const CMD = { SENSORS: 0x20, LIVE: 0x21, LOG_GET: 0x22, PIDS: 0x23, TRIP: 0x24, INFO: 0x25, CODES: 0x26, GRAPH: 0x27 };
+const CMD = { SENSORS: 0x20, LIVE: 0x21, LOG_GET: 0x22, PIDS: 0x23, TRIP: 0x24, INFO: 0x25, CODES: 0x26, GRAPH: 0x27, BAUD: 0x28 };
+// BAUD 0x28 (faster USB link): payload = speed as u32 little endian (230400 / 460800 / 921600, or 115200 to go back). The gauge always starts at 115200 and answers at the OLD speed;
+// after the answer (status 0) it changes its port, so change yours too. A gauge that has heard nothing for 2 s goes back to 115200 by itself. Older firmware answers status 2 (stay at 115200).
 const u16 = (p, i) => p[i] | (p[i + 1] << 8), s16 = (p, i) => (u16(p, i) << 16) >> 16;
 const u32 = (p, i) => (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (p[i + 3] << 24)) >>> 0, s32 = (p, i) => (u32(p, i) | 0);
 const NODATA32 = 0x80000000 | 0;                          // s32 -2147483648 = "no data" (a PID that is supported but silent right now)
