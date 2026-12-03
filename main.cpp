@@ -3,6 +3,7 @@
 // v1.3.0: wired only. OBD-II straight from a CAN module (the ESP32 CAN controller) and a K-line module (UART2): ISO 15765 CAN (11 / 29 bit, 500 / 250 kbit/s), ISO 9141-2 and ISO 14230 KWP2000 (both starts), found automatically;
 //         no Bluetooth, no adapter. Faster reading (hardware ID filter, direct ECU requests, up to 6 PIDs per request) and a screen that draws the moment RPM / speed arrive.
 // v1.3.1: the start-up logo is the still logo again (as before the app clip of v1.2.1; no intro_clip.h, about 0.9 MB of flash less).
+// v1.3.2: faster USB link to the Jet Honda APP: MFB-LINK command BAUD 0x28 (the app asks for 460800 after connecting at 115200; the port goes back to 115200 after 2 s without a frame), app-link task polls every 1 ms.
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -29,7 +30,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.3.1"
+#define FW_VERSION "v1.3.2"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
