@@ -1,7 +1,9 @@
 // JetOBD2 Smart Gauge - ESP32 CYD (ESP32-2432S028R), 320x240 landscape
 // v1.0.16: sync icon while the Jet Honda APP is linked; all screen data goes to the app over USB (PIDS, TRIP, INFO, CODES, GRAPH).
-// v1.0.15: Honda K-line board on the OBD2 / 6-pin plug or an ELM327 (Bluetooth Classic or BLE); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
-// OBD-II over ELM327 (Bluetooth Classic or BLE) for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
+// v1.3.0: wired only. OBD-II straight from a CAN module (the ESP32 CAN controller) and a K-line module (UART2): ISO 15765 CAN (11 / 29 bit, 500 / 250 kbit/s), ISO 9141-2 and ISO 14230 KWP2000 (both starts), found automatically;
+//         no Bluetooth, no adapter. Faster reading (hardware ID filter, direct ECU requests, up to 6 PIDs per request) and a screen that draws the moment RPM / speed arrive.
+// v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
+// OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
 #include <Arduino.h>
 #include <SPI.h>
@@ -15,53 +17,29 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #ifdef UPD_BUILD
-// Updater image: Wi-Fi + TLS instead of Bluetooth (the flash is too small for both). Tiny stand-ins keep the shared UI code compiling;
-// nothing here is ever called, the linker drops it.
+// Updater image: Wi-Fi + TLS. (The gauge image has no radio code at all since v1.3.0: OBD-II comes straight from the CAN / K-line modules.)
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include "mbedtls/version.h"
 #include "mbedtls/sha256.h"
 #include <map>
-typedef int esp_ble_addr_type_t;
-struct BTAddr { String toString() { return String(""); } };
-struct BTAdvertisedDevice { BTAddr getAddress() { return {}; } String getName() { return String(""); } int getRSSI() { return 0; } };
-struct BTScanResults { int getCount() { return 0; } BTAdvertisedDevice* getDevice(int) { return nullptr; } };
-struct BluetoothSerial { bool begin(const char*, bool) { return true; } void setPin(const char*) {} bool discoverAsync(void (*)(BTAdvertisedDevice*)) { return true; } void discoverAsyncStop() {}
-  BTScanResults* getScanResults() { return nullptr; } void end() {} int available() { return 0; } int read() { return -1; } void print(const char*) {} void print(char) {} bool connected() { return false; } void disconnect() {} bool connect(uint8_t*) { return false; } };
-struct BLEUUID { BLEUUID(uint16_t) {} String toString() { return String(""); } };
-struct BLEAddress { BLEAddress(uint8_t*) {} String toString() { return String(""); } };
-struct BLERemoteCharacteristic { bool canWrite() { return 0; } bool canWriteNoResponse() { return 0; } bool canNotify() { return 0; } bool canIndicate() { return 0; }
-  void registerForNotify(void (*)(BLERemoteCharacteristic*, uint8_t*, size_t, bool), bool) {} void writeValue(uint8_t*, size_t, bool) {} };
-struct BLERemoteService { BLEUUID getUUID() { return BLEUUID((uint16_t)0); } std::map<std::string, BLERemoteCharacteristic*>* getCharacteristics() { return nullptr; } };
-struct BLEClient { bool connect(BLEAddress, esp_ble_addr_type_t) { return false; } bool isConnected() { return false; } void disconnect() {} std::map<std::string, BLERemoteService*>* getServices() { return nullptr; } };
-struct BLEAdvertisedDevice { BLEAddress getAddress() { return BLEAddress(nullptr); } String getName() { return String(""); } int getRSSI() { return 0; } bool isAdvertisingService(BLEUUID) { return 0; } int getAddressType() { return 0; } };
-struct BLEScanResults { int getCount() { return 0; } BLEAdvertisedDevice getDevice(int) { return {}; } };
-struct BLEScan { void setActiveScan(bool) {} void setInterval(int) {} void setWindow(int) {} BLEScanResults start(int, bool) { return {}; } void clearResults() {} };
-struct BLEDevice { static void init(const char*) {} static BLEClient* createClient() { static BLEClient c; return &c; } static BLEScan* getScan() { static BLEScan s; return &s; } static void deinit(bool) {} };
-#else
-#include <BluetoothSerial.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
 #endif
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.2.1"
+#define FW_VERSION "v1.3.0"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
 XPT2046_Touchscreen ts(33, 36);
-BluetoothSerial BT;
 Preferences prefs;
 
 
 // ---------- settings ----------
 static volatile bool demoMode = false;            // DEMO (SETUP 2): a simulated car for the bench. Never saved: after a restart the gauge is back on the real car
 static bool warnOn = true, parkOn = true;
-static bool appBleOn = true;                    // the phone link over Bluetooth LE (Jet Honda APP, Nordic UART): off = no BLE advertising at all
+
 static bool afrRec = true;                       // REC of the petrol AFR map (the rpm tables always log)
 static bool colorful = true;                     // each reading in its own colour, rainbow tacho (off = the old white / blue look)
 enum { D_TRIP = 300, D_AVGS, D_DRIVE, D_PKRPM, D_PKSPD, D_PKCOOL, D_MINB };       // K-line mode: derived readings on the data page (trip, this drive's peaks)
@@ -153,7 +131,6 @@ static bool flipScr = false;                     // screen turned 180 degrees (g
 struct VMap { char c[6]; uint8_t m; };            // VIN characters 4-8 (model / type code) -> model the owner picked for them
 static VMap vmap[8]; static int nvmap = 0, vmapNext = 0;
 static volatile bool vinNew = false;             // a VIN was read: loop() applies it
-static volatile bool btBrowsing = false;         // the Bluetooth page is open: no automatic adapter search meanwhile
 static int effModel() { return vehModel >= 0 ? vehModel : autoModel; }
 
 // VIN world-manufacturer codes -> brand (0..5 = a brand above, 100+ = another make that is only named)
@@ -225,13 +202,14 @@ static const Pid PIDS[] = {
 static const int NPID = sizeof(PIDS) / sizeof(PIDS[0]);
 
 static float pv[256];
+static volatile uint32_t dataSeq = 0;                // counts new RPM / speed readings: the screen loop draws a frame at once when it moves
 static bool psup[256]; static uint8_t want[256];     // want: 0 no, 1 background, 2 on screen
 static uint32_t page[256];
-static volatile uint8_t linkMode = 0;     // 0 = ELM327 over Bluetooth, 1 = Honda K-line board on the UART pins (v1.0.13)
-static volatile int linkState = 0;        // 0 demo, 1 connecting, 2 connected, 3 no adapter chosen
+static volatile uint8_t linkMode = 0;     // 0 = OBD-II over the CAN / K-line modules (v1.3.0), 1 = Honda K-line table protocol on the UART pins (v1.0.13)
+static volatile int linkState = 0;        // 0 demo, 1 searching for a bus / connecting, 2 connected
 static volatile bool mil = false;
 static volatile int dtcCount = 0;
-static volatile int protoNum = 0;         // ELM327 protocol number in use (0 = unknown)
+static volatile int protoNum = 0;         // bus in use: 3 ISO 9141-2, 4 / 5 KWP2000, 6..9 CAN (0 = not connected)
 static volatile bool ecuDiesel = false, ecuDieselKnown = false, ecuHybrid = false;
 static char vinBuf[20] = "";
 static int vinBrand = -1;
@@ -248,255 +226,265 @@ static volatile int codeCount = 0, codeState = 0, codeVer = 0, req = 0;
 static volatile uint32_t monRaw = 0; static volatile bool monValid = false; static volatile int monVer = 0;
 // freeze frame (Mode 02)
 static char frzCode[6] = ""; static float frzVal[12]; static bool frzOk[12]; static volatile int frzState = 0, frzVer = 0;   // 0 none, 1 reading, 2 done, 3 no data
-// ---------- Bluetooth: nearby-device scan (Classic + BLE), chosen adapter, background link ----------
-#ifndef OBD_PIN
-#define OBD_PIN "1234"                       // first pairing PIN tried for Classic adapters (some use 0000 or 6789)
+// ---------- wired buses (v1.3.0): OBD-II straight from the board, no adapter, no Bluetooth ----------
+// CAN: the ESP32's own CAN controller (TWAI) + a CAN transceiver module on CAN_TX / CAN_RX (the module's RX / TX pins).
+// K-line: UART2 + a K-line module on KL_TX / KL_RX (the pins the Honda K-line mode uses too).
+// The OBD-II code further down still works with request / answer text, so elmQuery() runs the request on the bus and answers in the ELM327 layout
+// (hex without spaces, one line per message, "NO DATA" when the bus is alive but silent), and parseMsgs() reads it as before.
+#include "driver/twai.h"
+#include "driver/gpio.h"
+#ifndef CAN_TX
+#define CAN_TX 17                                    // here -> CAN module RX   (GPIO17, one of the RGB-LED pads of the CYD)
 #endif
-static const char* const PINS[] = {OBD_PIN, "0000", "6789", "1111"};
-static const int NPINS = 4;
-static volatile int pinIdx = 0, pinSaved = 0;     // PIN that works for the chosen adapter (saved); the next one is tried after a failed connect
-static volatile bool pinDirty = false;            // PIN state changed: save it from the UI loop
-static volatile bool pinOk = false;               // this adapter has connected with pinIdx at least once: stop guessing PINs
+#ifndef CAN_RX
+#define CAN_RX 16                                    // CAN module TX -> here   (GPIO16)
+#endif
+#ifndef KL_RX
+#define KL_RX 22                                     // K-line module TX -> here (the module's 3.3 V logic output; GPIO22 = CN1 yellow/blue wire)
+#endif
+#ifndef KL_TX
+#define KL_TX 27                                     // here -> K-line module RX
+#endif
+static uint8_t canPinSel = 0;                        // 0: the CAN module sits on CAN_TX / CAN_RX, 1: on the CN1 plug (GPIO27 / 22, as in the supplier's wiring sheet; then the K-line is not available)
+static int canTxPin() { return canPinSel ? KL_TX : CAN_TX; }
+static int canRxPin() { return canPinSel ? KL_RX : CAN_RX; }
+static volatile bool reconnectReq = false;           // Setup changed the bus / protocol / demo: the link is made again
+static void klOpen(); static void klClose();
+static uint8_t pidLen(uint8_t id);
+static inline int wh(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
+static void wHex(String& o, const uint8_t* p, int n) { static const char* H = "0123456789ABCDEF"; for (int i = 0; i < n; i++) { o += H[p[i] >> 4]; o += H[p[i] & 15]; } o += '\r'; }
 
-struct BtDev { char addr[18]; char name[26]; int8_t rssi; bool obd; bool ble; uint8_t atype; };
-static const int MAXBT = 24;
-static BtDev btList[MAXBT];
-static volatile int btCount = 0, btVer = 0;
-static volatile int scanState = 0;           // 0 idle, 1 scanning, 2 done, 3 failed
-static volatile bool scanReq = false, scanStop = false, reconnectReq = false;
-static char selAddr[18] = "", selName[26] = "";   // adapter picked by the user (saved in flash)
-static bool selBle = false; static uint8_t selAType = 0;   // ... its radio (Classic or BLE) and BLE address type
-static volatile uint32_t selGen = 0;              // counts picks, so a connect attempt that was already running for the old pick cannot change the new pick's PIN / GATT choice
-static portMUX_TYPE btMux = portMUX_INITIALIZER_UNLOCKED;
-static bool btReady = false, bleReady = false, linkActiveBle = false;
-static BLEClient* bleClient = nullptr;             // the one BLE client (created with the BLE stack)
-static BLERemoteCharacteristic* bleTx = nullptr;   // characteristic that takes our commands
+static bool wUp = false;                             // a bus is up and the car answered 0100
+static uint8_t wProto = 0;                           // 3 ISO 9141-2, 4 KWP2000 (5 baud start), 5 KWP2000 (fast start), 6..9 CAN 11 / 29 bit at 500 / 250 kbit/s
+static uint32_t wLastRx = 0;                         // time of the last good answer from the car
+static volatile uint16_t wRtt = 0;                   // round trip of the last request (ms x 10): request out -> answer complete
+static volatile uint32_t wEcuId = 0;                 // CAN: response ID of the engine ECU (0x7E8 ...), K-line: its address
 
-static void cleanName(char* d, size_t n, const char* s) {     // printable ASCII only
-  size_t k = 0; bool gap = false;
-  for (; *s && k + 1 < n; s++) {
-    unsigned char c = (unsigned char)*s;
-    if (c >= 32 && c < 127) { d[k++] = (char)c; gap = false; }
-    else if (!gap) { d[k++] = '?'; gap = true; }
+// ---- CAN ----
+static bool canWatching = false, kWoke = false;                // canWatching: the CAN controller listens (nothing sent) while the K-line is tried; kWoke: it saw a frame, the car is awake
+static bool canUp = false, canExt = false, canPhys = true; static uint32_t canEcu = 0; static uint8_t canPhysMiss = 0;
+static int canTxUsed = -1, canRxUsed = -1;                       // the pins the controller was started on (the pin choice may change while it runs)
+static void canPinsIdle() {                                      // TX rests high (recessive: the transceiver must never be held dominant), RX is an input; the pins are plain GPIO again
+  int tx = canTxUsed >= 0 ? canTxUsed : canTxPin(), rx = canRxUsed >= 0 ? canRxUsed : canRxPin();
+  gpio_reset_pin((gpio_num_t)tx); pinMode(tx, OUTPUT); digitalWrite(tx, HIGH);
+  gpio_reset_pin((gpio_num_t)rx); pinMode(rx, INPUT_PULLUP);
+  canTxUsed = canRxUsed = -1;
+}
+static void canStop() { canWatching = false; if (canUp) { twai_stop(); twai_driver_uninstall(); canUp = false; canPinsIdle(); } }
+static bool canStart(bool k250, bool ext, bool listenOnly, bool filter) {
+  canStop();
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)canTxPin(), (gpio_num_t)canRxPin(), listenOnly ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL);
+  g.tx_queue_len = 4; g.rx_queue_len = 48;
+  twai_timing_config_t t500 = TWAI_TIMING_CONFIG_500KBITS(), t250 = TWAI_TIMING_CONFIG_250KBITS();
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (filter) {                                                  // the hardware only lets the ECU answers in (0x7E8..0x7EF, or 0x18DAF1xx): the car's busy broadcast traffic never reaches the CPU
+    f.single_filter = true;
+    if (!ext) { f.acceptance_code = (uint32_t)0x7E8 << 21; f.acceptance_mask = ~((uint32_t)0x7F8 << 21); }
+    else { f.acceptance_code = (uint32_t)0x18DAF100u << 3; f.acceptance_mask = (uint32_t)0x7FF; }
   }
-  d[k] = 0;
+  canTxUsed = canTxPin(); canRxUsed = canRxPin();
+  if (twai_driver_install(&g, k250 ? &t250 : &t500, &f) != ESP_OK) return false;
+  if (twai_start() != ESP_OK) { twai_driver_uninstall(); return false; }
+  canUp = true; canExt = ext; return true;
 }
-static bool looksObd(const char* nm) {                        // names that look like an OBD-II adapter are listed first
-  static const char* const K[] = {"OBD", "ELM", "V-LINK", "VLINK", "VGATE", "VEEPEAK", "ICAR", "VIECAR", "KONNWEI", "KW90", "CARISTA", "LELINK", "FIXD", "BAFX"};
-  char u[26]; size_t i = 0;
-  for (; nm[i] && i + 1 < sizeof u; i++) u[i] = (char)toupper((unsigned char)nm[i]);
-  u[i] = 0;
-  for (const char* k : K) if (strstr(u, k)) return true;
-  return false;
+static bool canAlive() {
+  if ((uint32_t)(millis() - wLastRx) < 4000) return true;
+  twai_status_info_t s;
+  return canUp && twai_get_status_info(&s) == ESP_OK && s.state == TWAI_STATE_RUNNING && s.tx_error_counter < 64 && s.rx_error_counter < 64;
 }
-static bool parseAddr(const char* s, uint8_t* a) {
-  unsigned v[6];
-  if (sscanf(s, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
-  for (int i = 0; i < 6; i++) { if (v[i] > 255) return false; a[i] = (uint8_t)v[i]; }
-  return true;
+static void canHeal() {                                          // a lonely transmit (nobody acknowledges) can end in bus-off: start the controller again
+  twai_status_info_t s;
+  if (!canUp || twai_get_status_info(&s) != ESP_OK) return;
+  if (s.state == TWAI_STATE_BUS_OFF) {
+    twai_initiate_recovery();
+    for (int i = 0; i < 40; i++) { vTaskDelay(2); if (twai_get_status_info(&s) == ESP_OK && s.state == TWAI_STATE_STOPPED) break; }
+    twai_start();
+  } else if (s.state == TWAI_STATE_STOPPED) twai_start();
 }
-static bool btBetter(const BtDev& a, const BtDev& b, bool byRssi) {   // OBD-looking names first, then strongest signal
-  if (a.obd != b.obd) return a.obd;
-  if (!byRssi) return false;
-  return (a.rssi ? a.rssi : -127) > (b.rssi ? b.rssi : -127);
+static bool canTx(uint32_t id, bool ext, const uint8_t* d, int n) {
+  twai_message_t m; memset(&m, 0, sizeof m);
+  m.identifier = id; m.extd = ext ? 1 : 0; m.data_length_code = 8;
+  memcpy(m.data, d, n > 8 ? 8 : n);
+  return twai_transmit(&m, pdMS_TO_TICKS(15)) == ESP_OK;
 }
-// Add or refresh one device (same address on the same radio = same entry). When the list is full a better device replaces the weakest.
-static void btInsert(const BtDev& t) {                        // caller holds btMux
-  for (int i = 0; i < btCount; i++) {
-    if (btList[i].ble != t.ble || strcmp(btList[i].addr, t.addr)) continue;
-    if (t.name[0]) { memcpy(btList[i].name, t.name, sizeof t.name); btList[i].obd = btList[i].obd || t.obd; }
-    if (t.rssi) btList[i].rssi = t.rssi;
-    if (t.ble) btList[i].atype = t.atype;
-    return;
+static bool canIsResp(uint32_t id, bool ext) { return ext ? (id & 0x1FFFFF00u) == 0x18DAF100u : (id >= 0x7E8 && id <= 0x7EF); }
+static uint32_t canReqFor(uint32_t respId, bool ext) { return ext ? (0x18DA0000u | ((respId & 0xFF) << 8) | 0xF1u) : respId - 8; }   // physical request ID of the ECU that answered with respId
+struct TpSlot { uint32_t id; uint16_t total, got; uint8_t sn; bool act; uint8_t b[46]; };
+static TpSlot tpS[4];
+// One request on CAN: rq = service + data (up to 7 bytes), sent as a single frame. Returns the number of complete answers (ISO 15765-2 frames put together), the answers as text lines in o.
+// maxMsgs: 0 = take everything that comes (stop after a short silence), n = stop at the n-th answer (the ELM327's "count" digit). firstTmo = how long to wait for the first answer (ms).
+// The engine ECU is asked directly (its own request ID) once it is known and one answer is wanted; everything else goes to all ECUs (0x7DF / 0x18DB33F1).
+static int canExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, String& o) {
+  twai_message_t m;
+  while (twai_receive(&m, 0) == ESP_OK) {}                       // frames that are left from before
+  bool phys = canPhys && canEcu && maxMsgs == 1 && (rq[0] == 0x01 || rq[0] == 0x02);
+  uint32_t rid = phys ? canReqFor(canEcu, canExt) : (canExt ? 0x18DB33F1u : 0x7DFu);
+  uint8_t f[8]; memset(f, 0, sizeof f); f[0] = (uint8_t)rn; memcpy(f + 1, rq, rn);
+  uint32_t tSent = millis();
+  if (!canTx(rid, canExt, f, 8)) { canHeal(); if (!canTx(rid, canExt, f, 8)) return 0; }
+  memset(tpS, 0, sizeof tpS);
+  uint32_t deadline = tSent + firstTmo, lastAct = tSent, best = 0; int nm = 0; bool anyAct = false;
+  for (;;) {
+    uint32_t now = millis();
+    int32_t left = (int32_t)(deadline - now);
+    if (nm > 0 && !anyAct) { int32_t q = (int32_t)(lastAct + 18 - now); if (q < left) left = q; }          // answers are in: wait for stragglers (other ECUs) for 18 ms only
+    if (left <= 0) break;
+    esp_err_t re = twai_receive(&m, pdMS_TO_TICKS(left));
+    if (re != ESP_OK) { if (re != ESP_ERR_TIMEOUT) vTaskDelay(1); continue; }                              // a timeout re-checks the clock above
+    if (m.rtr || (bool)m.extd != canExt || m.data_length_code < 1 || !canIsResp(m.identifier, canExt)) continue;
+    now = millis(); lastAct = now;
+    int si = -1; for (int i = 0; i < 4; i++) if (tpS[i].act && tpS[i].id == m.identifier) si = i;
+    uint8_t pci = m.data[0] >> 4; const uint8_t* pd = nullptr; int pl = 0; uint8_t msgBuf[46]; bool done = false;
+    if (pci == 0) { pl = m.data[0] & 15; if (pl == 0 || pl > m.data_length_code - 1 || pl > 7) continue; pd = m.data + 1; done = true; }
+    else if (pci == 1) {
+      if (m.data_length_code < 8) continue;
+      if (si < 0) for (int i = 0; i < 4; i++) if (!tpS[i].act) { si = i; break; }
+      if (si < 0) continue;
+      TpSlot& s = tpS[si]; s.act = true; s.id = m.identifier; s.total = (uint16_t)(((m.data[0] & 15) << 8) | m.data[1]); s.got = 6; s.sn = 1;
+      memcpy(s.b, m.data + 2, 6);
+      uint8_t fc[8] = {0x30, 0, 0, 0, 0, 0, 0, 0};                                                         // flow control: send everything, no pause
+      canTx(canReqFor(m.identifier, canExt), canExt, fc, 8);
+    } else if (pci == 2) {
+      if (si < 0) continue;
+      TpSlot& s = tpS[si];
+      if ((m.data[0] & 15) != s.sn) { s.act = false; continue; }                                           // a frame was lost
+      s.sn = (uint8_t)((s.sn + 1) & 15);
+      int take = m.data_length_code - 1; if (take > s.total - s.got) take = s.total - s.got;
+      for (int i = 0; i < take; i++) { int at = s.got + i; if (at < (int)sizeof s.b) s.b[at] = m.data[1 + i]; }
+      s.got = (uint16_t)(s.got + take);
+      if (s.got >= s.total) { pl = s.total > sizeof s.b ? (int)sizeof s.b : s.total; memcpy(msgBuf, s.b, pl); pd = msgBuf; done = true; s.act = false; }
+    } else continue;
+    anyAct = false; for (int i = 0; i < 4; i++) if (tpS[i].act) anyAct = true;
+    if (!done) continue;
+    if (pl >= 3 && pd[0] == 0x7F && pd[2] == 0x78) { if ((int32_t)(deadline - now) < 1500) deadline = now + 1500; continue; }   // "response pending": the ECU is busy, wait for the real answer
+    wHex(o, pd, pl); nm++;
+    if (pd[0] == (uint8_t)(rq[0] + 0x40) && (best == 0 || m.identifier < best)) best = m.identifier;
+    if (maxMsgs && nm >= maxMsgs) break;
   }
-  if (btCount < MAXBT) { btList[btCount] = t; btCount = btCount + 1; return; }
-  int w = 0;
-  for (int i = 1; i < btCount; i++) if (btBetter(btList[w], btList[i], true)) w = i;
-  if (btBetter(t, btList[w], true)) btList[w] = t;
+  if (nm) {
+    wLastRx = millis(); wRtt = (uint16_t)((wLastRx - tSent) * 10);
+    if (!canEcu && best) { canEcu = best; wEcuId = best; }
+    if (phys) canPhysMiss = 0;
+  } else if (phys && ++canPhysMiss >= 3) { canPhys = false; }     // the engine ECU does not take direct requests: all ECUs are asked from now on
+  return nm;
 }
 
-// Called by the Bluetooth stack for every Classic inquiry result (not on the UI core): copy under a lock, never draw here.
-static void onBtFound(BTAdvertisedDevice* d) {
-  auto as = d->getAddress().toString();       // Arduino String on this core (std::string on others): auto + c_str() fits both
-  auto ns = d->getName();
-  const char* ac = as.c_str();
-  if (strlen(ac) != 17) return;
-  BtDev t; memset(&t, 0, sizeof t);
-  for (int i = 0; i < 17; i++) t.addr[i] = (char)toupper((unsigned char)ac[i]);
-  cleanName(t.name, sizeof t.name, ns.c_str());
-  t.rssi = (int8_t)d->getRSSI(); t.obd = looksObd(t.name);
-  portENTER_CRITICAL(&btMux); btInsert(t); portEXIT_CRITICAL(&btMux);
-  btVer = btVer + 1;
+// ---- K-line (ISO 9141-2 and ISO 14230-4 / KWP2000) ----
+#define K_P3_STD 60                                              // pause between an answer and the next request: the standard says 55 ms from the END of the ECU's last byte; a little margin on top
+static bool kGarbled = false;                                    // the last K-line request got a complete frame that did not add up (the caller may simply ask again)
+static uint8_t kProto = 0, kEcuAddr = 0x10; static uint32_t kLast = 0; static uint16_t kP3 = K_P3_STD, kP3Ok = 0; static bool kP3Lock = false; static uint8_t kP3Miss = 0;
+static void kNote(bool ok) {                                     // time between an answer and the next request (P3): the standard is 55 ms; most ECUs take 30 and then 12 ms.
+  if (kP3Lock) return;                                           // two misses while the pause was shortened: back one step, and it stays there
+  if (ok) { if (kP3 > 12 && ++kP3Ok >= 24) { kP3 = kP3 > 30 ? 30 : 12; kP3Ok = 0; kP3Miss = 0; } }
+  else { kP3Ok = 0; if (kP3 < K_P3_STD && ++kP3Miss >= 2) { kP3 = kP3 <= 12 ? 30 : K_P3_STD; kP3Lock = true; } }       // (a miss is followed by a late, successful request: only the sum of misses counts, not a run of them)
 }
-
-static void appBleLost();
-static void btUp() { if (!btReady) { BT.begin("JETOBD-GAUGE", true); BT.setPin(PINS[pinIdx]); btReady = true; } }
-
-// forget the library's list of earlier scans (only if this core has discoverClear(); otherwise nothing happens)
-template <class T> static auto btForget(T& b, int) -> decltype(b.discoverClear(), void()) { b.discoverClear(); }
-template <class T> static void btForget(T&, long) {}
-
-// BLEDevice::deinit() if this core has it (it lets BLEDevice::init() run again after the shared Bluetooth stack was restarted)
-template <class T> static auto bleDeinit(int) -> decltype(T::deinit(false), void()) { T::deinit(false); }
-template <class T> static void bleDeinit(long) {}
-
-// Start a Classic inquiry. Some cores refuse a new one after an earlier connect attempt, so retry with a cleaner state each time.
-static bool startDiscovery() {
-  btForget(BT, 0);
-  if (BT.discoverAsync(onBtFound)) return true;
-  BT.discoverAsyncStop(); vTaskDelay(400);                 // an unfinished earlier inquiry can block a new one
-  if (BT.discoverAsync(onBtFound)) return true;
-  if (bleReady) { bleDeinit<BLEDevice>(0); bleReady = false; bleClient = nullptr; bleTx = nullptr; appBleLost(); }   // the restart below takes BLE down too (the phone server is made again by appBleTick); it is set up again when needed
-  BT.end(); btReady = false; vTaskDelay(400);              // last resort: restart the Bluetooth stack
-  btUp(); vTaskDelay(400);
-  btForget(BT, 0);
-  return BT.discoverAsync(onBtFound);
+static int kFrame(const uint8_t* d, int dn, uint8_t* f) {         // header + data + checksum
+  int n = 0;
+  if (kProto == 3) { f[n++] = 0x68; f[n++] = 0x6A; f[n++] = 0xF1; } else { f[n++] = (uint8_t)(0xC0 | dn); f[n++] = 0x33; f[n++] = 0xF1; }
+  memcpy(f + n, d, dn); n += dn;
+  uint8_t s = 0; for (int i = 0; i < n; i++) s = (uint8_t)(s + f[i]);
+  f[n++] = s; return n;
 }
-
-static bool classicScan() {
-  btUp();
-  if (!startDiscovery()) return false;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 10500 && !scanStop) vTaskDelay(50);
-  BT.discoverAsyncStop();
-  vTaskDelay(500);                            // let the last results arrive
-  BTScanResults* res = BT.getScanResults();   // final names / signal of everyone heard during the scan
-  if (res) for (int i = 0, n = res->getCount(); i < n; i++) { BTAdvertisedDevice* d = res->getDevice(i); if (d) onBtFound(d); }
-  return true;
+static int kExpect(const uint8_t* rq, int rn) {                  // ISO 9141-2 frames have no length byte: for a PID we know the length of the answer, so it is complete at once (-1 = the pause after the last byte ends it)
+  if (rq[0] != 0x01 || rn != 2) return -1;
+  uint8_t p = rq[1];
+  if ((p & 0x1F) == 0 || p == 0x01) return 6;
+  uint8_t l = pidLen(p); return l ? 2 + l : -1;
 }
-
-// ---- BLE (Bluetooth Low Energy): many "Bluetooth 4.0 / 5.0, iOS + Android" adapters (KONNWEI KW90x, ...) are BLE, not Classic ----
-static bool bleTxResp = true;                      // write with response (only if it has no write-without-response)
-static int bleTry = 0;                             // which GATT UART candidate to use; advances after a failed ELM handshake
-static uint8_t bleRx[1024]; static uint16_t bleHead = 0, bleTail = 0;   // notification bytes -> ELM reader (guarded by btMux)
-
-static void bleUp() {
-  if (bleReady) return;
-  BLEDevice::init("Jet Smart Gauge");              // the name the Jet Honda APP looks for (Jet... / MFB...); the same BLE stack also serves the phone
-  bleClient = BLEDevice::createClient();           // one client for the whole run (each createClient() takes a GATT slot)
-  bleReady = true;
-}
-static void bleNotify(BLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {   // BLE task: just store the bytes
-  portENTER_CRITICAL(&btMux);
-  for (size_t i = 0; i < n; i++) { uint16_t nx = (uint16_t)((bleHead + 1) & 1023); if (nx == bleTail) break; bleRx[bleHead] = d[i]; bleHead = nx; }
-  portEXIT_CRITICAL(&btMux);
-}
-static int bleAvail() { portENTER_CRITICAL(&btMux); int n = (bleHead - bleTail) & 1023; portEXIT_CRITICAL(&btMux); return n; }
-static int bleReadByte() {
-  int c = -1;
-  portENTER_CRITICAL(&btMux);
-  if (bleHead != bleTail) { c = bleRx[bleTail]; bleTail = (uint16_t)((bleTail + 1) & 1023); }
-  portEXIT_CRITICAL(&btMux);
-  return c;
-}
-static void bleFlush() { portENTER_CRITICAL(&btMux); bleTail = bleHead; portEXIT_CRITICAL(&btMux); }
-
-// scan results: the library returns either an object or a pointer depending on its version - these helpers take both
-template <class R> static int bleCount(R& r) { return r.getCount(); }
-template <class R> static int bleCount(R* r) { return r ? r->getCount() : 0; }
-template <class R> static auto bleDevAt(R& r, int i) -> decltype(r.getDevice(i)) { return r.getDevice(i); }
-template <class R> static auto bleDevAt(R* r, int i) -> decltype(r->getDevice(i)) { return r->getDevice(i); }
-
-static bool bleScan() {
-  bleUp();
-  BLEScan* sc = bleReady ? BLEDevice::getScan() : nullptr;
-  if (!sc) return false;
-  sc->setActiveScan(true);                         // scan responses carry the names
-  sc->setInterval(100); sc->setWindow(99);
-  auto found = sc->start(5, false);                // blocks for 5 s
-  for (int i = 0, n = bleCount(found); i < n; i++) {
-    auto d = bleDevAt(found, i);
-    auto as = d.getAddress().toString();
-    auto ns = d.getName();
-    const char* ac = as.c_str();
-    if (strlen(ac) != 17) continue;
-    BtDev t; memset(&t, 0, sizeof t);
-    for (int k = 0; k < 17; k++) t.addr[k] = (char)toupper((unsigned char)ac[k]);
-    cleanName(t.name, sizeof t.name, ns.c_str());
-    bool uart = d.isAdvertisingService(BLEUUID((uint16_t)0xFFF0)) || d.isAdvertisingService(BLEUUID((uint16_t)0xFFE0)) || d.isAdvertisingService(BLEUUID((uint16_t)0x18F0));
-    if (!t.name[0] && !uart) continue;             // anonymous BLE beacons are just noise
-    t.rssi = (int8_t)d.getRSSI(); t.ble = true; t.atype = (uint8_t)d.getAddressType(); t.obd = uart || looksObd(t.name);
-    portENTER_CRITICAL(&btMux); btInsert(t); portEXIT_CRITICAL(&btMux);
+// One request on the K-line. The reply frames are cut out of the byte stream (the board repeats our own bytes first: skipped), checked and written to o as text lines.
+static int kExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, String& o) {
+  uint32_t el = (uint32_t)(millis() - kLast); if (el < kP3) vTaskDelay(kP3 - el);
+  klOpen();
+  uint8_t f[72]; int fn = kFrame(rq, rn, f);
+  uint32_t tSent = millis();
+  Serial2.write(f, fn);
+  static uint8_t a[200]; int k = 0, pos = -1, nm = 0, expd = kExpect(rq, rn); bool garbled = false;
+  uint32_t deadline = tSent + firstTmo + (uint32_t)fn, tLast = tSent;
+  int want = maxMsgs ? maxMsgs : 1; uint32_t settle = maxMsgs ? (rn > 2 ? 30u : 0u) : 60u;
+  for (;;) {
+    bool got = false;
+    while (Serial2.available() && k < (int)sizeof a) { a[k++] = (uint8_t)Serial2.read(); got = true; }
+    uint32_t now = millis(); if (got) tLast = now;
+    if (pos < 0 && k >= 1) { if (a[0] != f[0]) pos = 0; else if (k >= fn) pos = memcmp(a, f, fn) ? 0 : fn; }
+    while (pos >= 0 && pos < k) {
+      int avail = k - pos, L, hdr = 3;
+      if (kProto != 3) {
+        if (avail < 2) break;                                                                           // the second byte (target address) has not arrived yet
+        if (a[pos + 1] != 0xF1) { pos++; continue; }                                                    // not the start of a reply frame: look further
+        int ln = a[pos] & 0x3F; if (!ln) { if (avail < 4) break; ln = a[pos + 3]; hdr = 4; } L = hdr + ln + 1;
+      } else {
+        if (a[pos] != 0x48) { pos++; continue; }
+        if (nm == 0 && expd > 0) L = 3 + expd + 1;
+        else { if ((uint32_t)(now - tLast) < 6) break; L = avail; }
+      }
+      if (L > avail) break;
+      uint8_t s = 0; for (int i = 0; i < L - 1; i++) s = (uint8_t)(s + a[pos + i]);
+      if (s != a[pos + L - 1]) garbled = true;                                                           // a whole frame came, but it does not add up: waiting longer will not help
+      if (s == a[pos + L - 1] && L > hdr + 1) {
+        const uint8_t* d = a + pos + hdr; int dl = L - hdr - 1; kEcuAddr = a[pos + 2];
+        if (dl >= 3 && d[0] == 0x7F && d[2] == 0x78) { if ((int32_t)(deadline - now) < 1500) deadline = now + 1500; }
+        else { wHex(o, d, dl > 46 ? 46 : dl); nm++; }
+      }
+      pos += L;
+    }
+    now = millis();
+    if (nm >= want && (settle == 0 || (uint32_t)(now - tLast) >= settle)) break;
+    if (nm == 0 && (garbled || (int32_t)(now - deadline) >= 0)) break;
+    if (nm > 0 && (uint32_t)(now - tLast) >= 90) break;
+    if (!got) vTaskDelay(1);
   }
-  btVer = btVer + 1;
-  sc->clearResults();
+  kNote(nm > 0); kGarbled = nm == 0 && garbled;
+  if (nm) { kLast = wLastRx = millis(); wRtt = (uint16_t)((kLast - tSent) * 10); wEcuId = kEcuAddr; } else kLast = millis();
+  return nm;
+}
+static void canWatchStart(bool k250) { if (canPinSel || canWatching || canUp) return; canWatching = canStart(k250, false, true, false); }      // listen only: the K-line search goes on, and ends at once when the car's CAN bus wakes up
+static bool kWake() { if (!canWatching) return false; twai_message_t m; if (twai_receive(&m, 0) == ESP_OK) kWoke = true; return kWoke; }
+static int kReadByte(uint32_t tmo) { uint32_t t0 = millis(); while ((uint32_t)(millis() - t0) < tmo) { if (Serial2.available()) return Serial2.read(); if (kWake()) return -1; vTaskDelay(1); } return -1; }
+static void kPrep() { klClose(); pinMode(KL_TX, OUTPUT); digitalWrite(KL_TX, HIGH); for (int i = 0; i < 11 && !kWake(); i++) vTaskDelay(30); }        // the line rests high for 300 ms before a start (W0)
+static bool kInitFast() {                                        // ISO 14230-4 fast start: K low 25 ms, high 25 ms, then StartCommunication
+  kPrep(); if (kWake()) return false;
+  digitalWrite(KL_TX, LOW); delayMicroseconds(25000); digitalWrite(KL_TX, HIGH); delayMicroseconds(25000);
+  klOpen(); kProto = 5; kP3 = K_P3_STD; kP3Ok = 0; kP3Miss = 0; kP3Lock = false; kLast = millis() - 100;
+  static const uint8_t sc[1] = {0x81};
+  String o; if (!kExec(sc, 1, 1, 350, o)) return false;
+  return o.length() >= 2 && o[0] == 'C' && o[1] == '1';
+}
+static bool kInitSlow(int force) {                               // 5 baud start with address 0x33: the key bytes tell ISO 9141-2 from KWP2000
+  kPrep(); if (kWake()) return false;
+  const uint8_t addr = 0x33;
+  digitalWrite(KL_TX, LOW); vTaskDelay(200);                     // start bit
+  for (int i = 0; i < 8; i++) { digitalWrite(KL_TX, ((addr >> i) & 1) ? HIGH : LOW); vTaskDelay(200); if (kWake()) { digitalWrite(KL_TX, HIGH); return false; } }
+  digitalWrite(KL_TX, HIGH); vTaskDelay(200);                    // stop bit
+  klOpen();
+  if (kReadByte(700) != 0x55) return false;
+  int k1 = kReadByte(120), k2 = kReadByte(120);
+  if (k1 < 0 || k2 < 0) return false;
+  vTaskDelay(30);
+  Serial2.write((uint8_t)(~k2 & 0xFF));
+  int e = kReadByte(200);
+  if (e == (~k2 & 0xFF)) e = kReadByte(200);                     // the board repeated our byte: the ECU's answer is the next one
+  if (e != 0xCC) return false;                                   // the address, inverted
+  bool kwp = k2 == 0x8F || k1 == 0x6B || k1 == 0xEF || k1 == 0xE9;
+  kProto = force ? (uint8_t)force : (kwp ? 4 : 3);
+  kP3 = K_P3_STD; kP3Ok = 0; kP3Miss = 0; kP3Lock = false; kLast = millis();
   return true;
 }
 
-static bool svcSkip(const char* u) {               // firmware-update services also look like "notify + write"
-  return strstr(u, "0000fe59") || strstr(u, "00010203-0405-0607-0809-0a0b0c0d1912") || strstr(u, "8d53dc1d");
-}
-static int svcPrio(const char* u) {                // typical ELM327 BLE adapters: FFF0, FFE0, 18F0, Nordic UART, "BLE serial"
-  static const char* const K[] = {"0000fff0", "0000ffe0", "000018f0", "6e400001", "e7810a71"};
-  for (const char* k : K) if (strstr(u, k)) return 2;
-  return 1;
-}
-static bool chCanWrite(BLERemoteCharacteristic* c) { return c->canWrite() || c->canWriteNoResponse(); }
-static bool chCanNotify(BLERemoteCharacteristic* c) { return c->canNotify() || c->canIndicate(); }
-
-// Find the serial-over-GATT pair (one characteristic that notifies, one that takes writes) and subscribe to the notifications.
-static bool bleSetupUart() {
-  bleTx = nullptr; bleFlush();
-  auto* svcs = bleClient->getServices();           // discovers the services on first use
-  if (!svcs) return false;
-  struct Cand { BLERemoteCharacteristic* nf; BLERemoteCharacteristic* wr; int prio; };
-  Cand cand[8]; int nc = 0;
-  for (auto& sv : *svcs) {
-    BLERemoteService* s = sv.second; if (!s) continue;
-    auto su = s->getUUID().toString();
-    char us[48]; { size_t k = 0; for (const char* q = su.c_str(); *q && k + 1 < sizeof us; q++) us[k++] = (char)tolower((unsigned char)*q); us[k] = 0; }
-    if (svcSkip(us)) continue;
-    auto* chs = s->getCharacteristics(); if (!chs) continue;
-    BLERemoteCharacteristic *nf = nullptr, *wr = nullptr;
-    for (auto& cv : *chs) { BLERemoteCharacteristic* c = cv.second; if (c && !nf && chCanNotify(c)) nf = c; }
-    for (auto& cv : *chs) { BLERemoteCharacteristic* c = cv.second; if (c && c != nf && chCanWrite(c)) { wr = c; break; } }
-    if (!wr && nf && chCanWrite(nf)) wr = nf;      // one characteristic does both (HM-10 style FFE1)
-    if (nf && wr && nc < 8) { cand[nc].nf = nf; cand[nc].wr = wr; cand[nc].prio = svcPrio(us); nc++; }
-  }
-  if (!nc) return false;
-  Cand ord[8]; int no = 0;                         // known UART services first; a failed handshake moves on to the next one
-  for (int p = 2; p >= 1; p--) for (int i = 0; i < nc; i++) if (cand[i].prio == p) ord[no++] = cand[i];
-  const Cand& pick = ord[bleTry % no];
-  bleTx = pick.wr; bleTxResp = !bleTx->canWriteNoResponse();
-  pick.nf->registerForNotify(bleNotify, pick.nf->canNotify());
-  return true;
-}
-
-// ---- one interface for the ELM327 code: Classic SPP or BLE, whichever radio the chosen adapter uses ----
-static int linkAvail() { return linkActiveBle ? bleAvail() : BT.available(); }
-static int linkRead() { return linkActiveBle ? bleReadByte() : BT.read(); }
-static void linkSend(const char* cmd) {            // command text + carriage return
-  if (!linkActiveBle) { BT.print(cmd); BT.print('\r'); return; }
-  if (!bleTx) return;
-  uint8_t b[40]; size_t n = strlen(cmd); if (n > 30) n = 30;
-  memcpy(b, cmd, n); b[n++] = '\r';
-  for (size_t o = 0; o < n; o += 20) bleTx->writeValue(b + o, (n - o) > 20 ? 20 : (n - o), bleTxResp);   // default BLE payload is 20 bytes
-}
-static bool linkIsUp() { return linkActiveBle ? (bleClient && bleClient->isConnected()) : (btReady && BT.connected()); }
-static void linkDown() {
-  if (linkActiveBle) { if (bleClient && bleClient->isConnected()) bleClient->disconnect(); bleTx = nullptr; bleFlush(); }
-  else if (btReady && BT.connected()) BT.disconnect();
-}
-static bool linkConnect(const char* sa, bool ble, uint8_t atype) {
-  uint8_t a[6];
-  if (!parseAddr(sa, a)) return false;
-  linkDown();                                      // the chosen adapter may use the other radio than the last link
-  linkActiveBle = ble;
-  if (!ble) { btUp(); BT.setPin(PINS[pinIdx]); return BT.connect(a); }
-  bleUp();
-  BLEAddress ad(a);
-  if (!bleClient->connect(ad, (esp_ble_addr_type_t)atype)) return false;
-  if (!bleSetupUart()) { bleClient->disconnect(); return false; }
-  return true;
-}
-
-static void doScan() {
-  portENTER_CRITICAL(&btMux); btCount = 0; portEXIT_CRITICAL(&btMux);
-  scanStop = false; scanState = 1; btVer = btVer + 1;
-  bool was = linkIsUp(); linkDown(); if (was) vTaskDelay(200);   // no inquiry while a link is up
-  bool okC = classicScan();
-  bool okB = scanStop ? false : bleScan();         // a tap on a device during the Classic part skips the BLE part
-  scanState = (okC || scanStop || (okB && btCount > 0)) ? 2 : 3; btVer = btVer + 1;   // failed = nothing could be scanned and nothing was found
+// ---- the link, as the OBD-II code sees it ----
+static bool abortWait() { return reconnectReq || demoMode || linkMode != 0; }                  // the user asked for something else
+static bool linkIsUp() { return wUp; }
+static void linkDown() { canStop(); klClose(); wUp = false; wProto = 0; canEcu = 0; canPhys = true; canPhysMiss = 0; kProto = 0; wEcuId = 0; }
+static String elmQuery(const char* cmd, uint32_t tmo = 1500) {   // "010C1" = service 01, PID 0C, one answer wanted; "0100" = all ECUs; "03" ...
+  String r; if (!wUp) return r;
+  uint8_t rq[8]; int rn = 0, len = (int)strlen(cmd), dig = 0;
+  if (len & 1) { dig = wh(cmd[len - 1]); len--; }
+  for (int i = 0; i + 1 < len && rn < 7; i += 2) rq[rn++] = (uint8_t)((wh(cmd[i]) << 4) | wh(cmd[i + 1]));
+  if (!rn) return r;
+  if (tmo > 1500) tmo = 1500;
+  r.reserve(96);
+  int nm = wProto >= 6 ? canExec(rq, rn, dig, tmo, r) : kExec(rq, rn, dig, tmo, r);
+  if (!nm && (wProto >= 6 ? canAlive() : (uint32_t)(millis() - wLastRx) < 4000)) r += "NO DATA\r";
+  return r;
 }
 
 static float decodePid(uint8_t id, const uint8_t* b, int n) {
@@ -538,22 +526,7 @@ static float getVal(uint8_t pid, bool& ok) {
   return snapOn ? pvS[pid] : pv[pid];
 }
 
-// ---------- ELM327 communication (runs in obdTask) ----------
-static int linkAvail(); static int linkRead(); static void linkSend(const char* cmd); static bool linkIsUp();   // Classic or BLE, see the Bluetooth section
-static bool abortWait() { return scanReq || reconnectReq || demoMode || !linkIsUp(); }   // the user asked for something else, or the link dropped
-static String elmQuery(const char* cmd, uint32_t tmo = 1500) {
-  while (linkAvail()) linkRead();
-  linkSend(cmd);
-  String r; r.reserve(96); uint32_t t0 = millis();
-  while (millis() - t0 < tmo) {
-    bool got = false;
-    while (linkAvail()) { char c = (char)linkRead(); got = true; if (c == '>') return r; r += c; }
-    if (abortWait()) break;
-    if (!got) vTaskDelay(1);
-  }
-  return r;
-}
-
+// ---------- OBD-II requests (runs in obdTask): the answers are ELM327-style text lines, see elmQuery() ----------
 // One reply = a list of messages (one per ECU / frame group). Handles the CAN multi-frame layout
 // ("014" then "0: ..." "1: ...") and the K-line layout (one short line per frame).
 struct Msg { uint8_t b[48]; uint8_t n; };
@@ -599,8 +572,10 @@ static uint32_t iterNow = 0;                                // poll round counte
 static bool vinPending = false;                             // the VIN is read a few rounds after the link came up, so the first values show at once
 static volatile uint16_t obdRpmMs = 0;                      // measured time between two RPM updates (shown on the ECU page)
 static void resetPollState() { memset(pfail, 0, sizeof pfail); memset(pskip, 0, sizeof pskip); multiBad = 0; multiShort = 0; }
-static void multiOff() { multiOk = false; kMulti = false; resetPollState(); }       // the car does not take combined requests: one PID per request from now on
-static uint32_t pollTmo() { return protoNum >= 6 ? 800 : 1500; }   // CAN answers in milliseconds: a silent adapter is noticed quickly
+static uint8_t multiMax = 6;                                 // PIDs per combined CAN request (J1979 allows 6; some ECUs take fewer)
+static void multiOff() { multiOk = false; kMulti = false; multiMax = 6; resetPollState(); }
+static void multiShrink() { if (multiMax > 4) multiMax = 4; else if (multiMax > 2) multiMax = 2; else { multiOff(); return; } multiBad = 0; multiShort = 0; }       // the car does not take combined requests: one PID per request from now on
+static uint32_t pollTmo() { return protoNum >= 6 ? 150 : 350; }    // CAN answers in 5-30 ms, K-line in 25-60 ms: a silent car is noticed quickly
 static bool queryPid(uint8_t pid, uint8_t* b, int& n, uint32_t tmo = 1200, int mode = 1, int frame = -1) {
   char cmd[12];
   bool dig = mode == 1 && cntOk;
@@ -637,51 +612,82 @@ static void discoverPids() {
   }
 }
 
-static bool elmAlive = false;                // set by elmInit: the adapter answered like an ELM327 (so the link itself is fine, even if the car is off)
-static int lastProto = 0;                    // protocol that worked last time (saved), tried first
-static int userProto = 0;                    // 0 = automatic, 1..9 = bus protocol forced from Setup 2 (saved)
+static int lastProto = 0;                    // bus that worked last time (saved), tried first
+static int userProto = 0;                    // 0 = automatic, 3..9 = bus forced from Setup 2 (saved): 3 ISO 9141, 4 / 5 KWP2000, 6..9 CAN
 static volatile bool protoDirty = false;
 static bool replyIs0100(const String& r) {
   int nm = parseMsgs(r, msgs, MAXM);
   for (int i = 0; i < nm; i++) if (msgs[i].n >= 2 && msgs[i].b[0] == 0x41 && msgs[i].b[1] == 0x00) return true;
   return false;
 }
-static bool tryProto(int p, uint32_t tmo) {
-  char c[10]; snprintf(c, sizeof c, "ATSP%d", p);
-  elmQuery(c, 1500);
-  return replyIs0100(elmQuery("0100", tmo));
+static bool canListen(bool k250) {           // CAN, listen only, one speed: is anybody talking? Nothing is sent, so a sleeping or a different bus is left alone
+  if (!canStart(k250, false, true, false)) return false;
+  twai_message_t m; bool seen = false; uint32_t t0 = millis();
+  while (!seen && (uint32_t)(millis() - t0) < 350 && !abortWait()) {
+    esp_err_t e = twai_receive(&m, pdMS_TO_TICKS(10));
+    seen = e == ESP_OK; if (e != ESP_OK && e != ESP_ERR_TIMEOUT) vTaskDelay(1);
+  }
+  canStop(); return seen;
 }
-static bool elmInit() {
-  String z = elmQuery("ATZ", 3500), e = elmQuery("ATE0");
-  elmAlive = z.indexOf("ELM") >= 0 || e.indexOf("OK") >= 0;
-  if (!elmAlive) { e = elmQuery("ATE0"); elmAlive = e.indexOf("OK") >= 0; }
-  elmQuery("ATL0"); elmQuery("ATS0"); elmQuery("ATH0");
-  protoNum = 0;
-  bool ok = false, forced = userProto >= 1 && userProto <= 9;
-  if (forced) ok = tryProto(userProto, userProto >= 6 ? 9000 : 15000);                                    // protocol chosen by the user
-  if (!ok && !forced && lastProto >= 1 && lastProto <= 9) ok = tryProto(lastProto, lastProto >= 6 ? 7000 : 12000);   // the protocol that worked before: quick start
-  if (!ok && !forced) { elmQuery("ATSP0", 1500); ok = replyIs0100(elmQuery("0100", 22000)); }             // automatic search (K-line slow init takes a few seconds per protocol)
-  static int initFails = 0;
-  if (!ok && !forced && elmAlive && !abortWait() && (initFails++ % 4) == 0) {                                          // manual sweep (first try, then every 4th), most common protocols first
-    static const uint8_t SW[] = {6, 7, 5, 4, 3, 8, 9, 2, 1};
-    for (unsigned i = 0; i < sizeof SW && !ok; i++) {
-      if (SW[i] == lastProto) continue;
-      if (tryProto(SW[i], SW[i] >= 6 ? 4000 : 9000)) { ok = true; break; }
-      if (abortWait()) break;
+static bool wTryCan(int p) {                 // 6 / 7 = 11 / 29 bit at 500 kbit/s, 8 / 9 = at 250 kbit/s
+  bool k250 = p == 8 || p == 9, ext = p == 7 || p == 9;
+  if (!canStart(k250, ext, false, true)) return false;
+  wProto = (uint8_t)p; wUp = true; canEcu = 0; canPhys = true; canPhysMiss = 0;
+  for (int a = 0; a < 2 && !abortWait(); a++) if (replyIs0100(elmQuery("0100", 300))) return true;
+  linkDown(); return false;
+}
+static bool wTryK(int p) {                   // 5 = ISO 14230-4 fast start; 4 / 3 = 5 baud start with that header; 0 = 5 baud start, the key bytes decide (the other header is tried when the first stays silent)
+  if (canPinSel || abortWait()) return false;
+  bool ok = p == 5 ? kInitFast() : kInitSlow(p == 3 || p == 4 ? p : 0);
+  if (!ok) { linkDown(); return false; }
+  wUp = true; wProto = kProto;
+  if (p == 5) { for (int a = 0; a < 2; a++) { if (replyIs0100(elmQuery("0100", 600))) return true; if (!kGarbled) break; } }       // a garbled answer (bad checksum): just ask again
+  else {
+    uint8_t first = kProto;
+    for (int i = 0; i < ((p == 3 || p == 4) ? 1 : 2) && !abortWait(); i++) {
+      kProto = i ? (first == 3 ? 4 : 3) : first; wProto = kProto;
+      for (int a = 0; a < 2; a++) { if (replyIs0100(elmQuery("0100", 700))) return true; if (!kGarbled) break; }
     }
   }
+  linkDown(); return false;
+}
+static void canWatchStop() { if (canWatching) canStop(); }
+static uint8_t sweepNo = 0, kSweep = 0;                  // 0 = the first sweep since the link was lost / asked for: the bus that worked last time goes first
+static bool elmInit() {                      // brings a bus up: the forced one, the one that worked last time, then CAN (only where frames are flying), then the K-line
+  linkDown(); protoNum = 0;
+  bool ok = false;
+  if (userProto >= 3 && userProto <= 9) {
+    if (!abortWait()) { int p = userProto; ok = p >= 6 ? (canListen(p == 8 || p == 9) && wTryCan(p)) : wTryK(p); }
+  } else {
+    int lp = lastProto; bool seen = false;
+    if (sweepNo++ == 0 && lp >= 3 && lp <= 9 && !abortWait()) ok = lp >= 6 ? (canListen(lp == 8 || lp == 9) && wTryCan(lp)) : wTryK(lp);
+    for (int round = 0; round < 3 && !ok && !abortWait(); round++) {
+      kWoke = false; bool s250first = lp == 8 || lp == 9;
+      for (int i = 0; i < 2 && !ok && !abortWait(); i++) {                                   // CAN: listen first (nothing is sent to a sleeping bus), the speed that worked last time first
+        bool s250 = i == 0 ? s250first : !s250first;
+        if (!canListen(s250)) continue;
+        seen = true;
+        int a = s250 ? 8 : 6, b = s250 ? 9 : 7; if (lp == b) { int t = a; a = b; b = t; }    // 29-bit first when that is what worked last time
+        ok = wTryCan(a) || wTryCan(b);
+      }
+      if (ok || abortWait()) break;
+      if (seen && (kSweep++ % 3) != 2) break;                                                 // frames fly but the engine ECU is not answering (ignition off?): the K-line (a long search) only every 3rd sweep, so a waking ECU is found fast
+      // K-line. When no CAN frame flies at all, a listener on the CAN pins runs meanwhile: the search ends the moment the car's bus wakes up
+      if (!seen) canWatchStart(s250first);
+      ok = wTryK(5);
+      if (!ok && !kWoke && !abortWait()) { if (!seen) canWatchStart(s250first); ok = wTryK(0); }
+      canWatchStop();
+      if (!kWoke) break;                                                                      // nothing woke up: report "not found", the caller waits and sweeps again
+    }
+    canWatchStop();
+  }
   if (!ok) return false;
-  initFails = 0;
-  String d = elmQuery("ATDPN", 1000); d.trim();
-  int p = 0;
-  for (unsigned i = 0; i < d.length(); i++) { char c = d[i]; if (c >= '1' && c <= '9') { p = c - '0'; break; } }
-  protoNum = p;
-  cntOk = true; multiOk = p >= 6; resetPollState(); kMulti = p >= 3 && p <= 5; obdRpmMs = 0;       // CAN: combined requests are tried first and dropped by themselves if the car does not take them
-  if (p >= 3 && p <= 5) elmQuery("ATST64", 1000);            // slow K-line ECUs: allow 400 ms for an answer
-  if (p && p != lastProto) { lastProto = p; protoDirty = true; }
+  sweepNo = 0; kSweep = 0;
+  int p = wProto; protoNum = p;
+  cntOk = true; multiOk = p >= 6; multiMax = 6; resetPollState(); kMulti = p >= 3 && p <= 5; obdRpmMs = 0;       // CAN: combined requests are tried first and dropped by themselves if the car does not take them
+  if (p != lastProto) { lastProto = p; protoDirty = true; }
   return true;
 }
-
 // ---------- vehicle identification ----------
 static void collectAscii(int nm, uint8_t pid, char* dst, size_t cap, bool vinOnly) {
   size_t k = 0; dst[0] = 0;
@@ -792,7 +798,7 @@ static bool plausible(uint8_t pid, float v) {                        // "not ava
   }
   return true;
 }
-static void storePid(uint8_t pid, const uint8_t* b, int n, uint32_t t) { float v = decodePid(pid, b, n); if (plausible(pid, v)) { pv[pid] = v; page[pid] = t; } }
+static void storePid(uint8_t pid, const uint8_t* b, int n, uint32_t t) { float v = decodePid(pid, b, n); if (plausible(pid, v)) { pv[pid] = v; page[pid] = t; if (pid == 0x0C || pid == 0x0D) dataSeq = dataSeq + 1; } }
 static int queryMulti(const uint8_t* ids, int cnt, uint8_t* got) {  // one request for several PIDs; got[i] = 1 when ids[i] was decoded; returns how many
   char cmd[24]; int k = snprintf(cmd, sizeof cmd, "01");
   for (int i = 0; i < cnt; i++) k += snprintf(cmd + k, sizeof cmd - k, "%02X", ids[i]);
@@ -823,7 +829,7 @@ static int pollGroup(const uint8_t* ids, int cnt, int& fails) {      // returns 
   int ok = queryMulti(ids, cnt, got);
   if (ok == 0) {                                                     // nothing decoded: the car is silent, or it does not take combined requests - one plain RPM query tells which
     int f2 = 0;
-    if (pollPid(0x0C, f2)) { fails = 0; if (++multiBad >= 2) multiOff(); }
+    if (pollPid(0x0C, f2)) { fails = 0; if (++multiBad >= 2) { if (protoNum >= 6) multiShrink(); else multiOff(); } }
     else fails++;
     ftSilent++;
     return 0;
@@ -832,7 +838,7 @@ static int pollGroup(const uint8_t* ids, int cnt, int& fails) {      // returns 
   if (got[0]) noteRpm();
   bool all = true;
   for (int q = 0; q < cnt; q++) { if (got[q]) { pfail[ids[q]] = 0; pskip[ids[q]] = 0; } else { all = false; notePidFail(ids[q]); } }
-  if (all) multiShort = 0; else if (++multiShort >= 6) multiOff();   // the car only answers part of a combined request: back to single requests
+  if (all) multiShort = 0; else if (++multiShort >= 6) { if (protoNum >= 6 && ok >= 2) { multiMax = (uint8_t)ok; multiShort = 0; } else multiOff(); }   // the car only answers part of a combined request: so many PIDs from now on, then one at a time
   return ok;
 }
 static bool pollPid(uint8_t pid, int& fails) {
@@ -851,30 +857,6 @@ static bool pollPid(uint8_t pid, int& fails) {
   return true;
 }
 
-// ---------- faster ELM timing on CAN (v1.0.12) ----------
-static uint8_t ftState = 0;                                          // 0 not used (K-line, adapter refused), 1 on trial, 2 kept, 3 given up (the adapter did worse with it)
-static char ftBadAddr[18] = "";                                      // the adapter that did worse: not tried again
-static uint16_t ftN = 0, ftMiss = 0;
-static void ftBegin() {
-  ftState = 0; ftN = ftMiss = 0;
-  if (protoNum < 6 || !selAddr[0] || !strcmp(ftBadAddr, selAddr)) return;
-  if (elmQuery("ATAT2", 800).indexOf("OK") < 0) return;              // an adapter without adaptive timing: leave it as it is
-  elmQuery("ATST19", 800);                                           // 25 x 4 ms = 100 ms to wait for an answer (the ELM default is 200 ms)
-  ftState = 1;
-}
-static void ftRevert() {
-  elmQuery("ATAT1", 800); elmQuery("ATST32", 800);                   // the ELM defaults
-  ftState = 3;
-  int f = 0;
-  if (pollPid(0x0C, f)) { strncpy(ftBadAddr, selAddr, sizeof ftBadAddr - 1); ftBadAddr[sizeof ftBadAddr - 1] = 0; protoDirty = true; }   // the car answers now: it was the timing. (Silent still = ignition off, not the adapter's fault: not remembered)
-}
-static void ftWatch(uint16_t asks, uint16_t misses) {                // after each round while the timing is on trial
-  if (ftState != 1) return;
-  ftN += asks; ftMiss += misses;
-  if (ftMiss >= 6 && ftMiss * 3 > ftN) ftRevert();                   // more than 1 request in 3 came back empty: worse than before
-  else if (ftN >= 100) ftState = 2;                                  // 100 requests without trouble: keep it
-}
-
 // ---------- CAN listen (v1.0.12) ----------
 struct LsRow { uint16_t id; uint16_t n; uint8_t d[8]; uint8_t dn; };
 static const int LS_MAX = 40;                                        // distinct IDs followed in "all IDs" mode
@@ -883,13 +865,10 @@ static volatile uint8_t listenMode = 0, listenGen = 0, listenSt = 0; // mode 0 =
 static volatile uint32_t lsTotal = 0, lsStart = 0; static volatile uint16_t lsRate = 0; static volatile uint8_t lsBuf = 0, lsDistinct = 0;
 static LsRow lsLast, lsTop[5]; static volatile uint8_t lsTopN = 0;  // the last frame of the filtered ID; the five busiest IDs of the last second
 static LsRow lsTab[LS_MAX]; static uint8_t lsTabN = 0; static uint16_t lsWin = 0;
-static void lsLine(const char* s, int k) {                           // "2020B5C0000FF0000": 3 hex digits of ID, then the data bytes (ATH1, spaces off)
-  if (k >= 10 && !strncmp(s, "BUFFERFULL", 10)) { lsBuf = 1; return; }
-  if (k < 3 || k > 19 || ((k - 3) & 1) || !isHexStr(s, k)) return;
-  uint16_t id = (uint16_t)((hv(s[0]) << 8) | (hv(s[1]) << 4) | hv(s[2]));
-  int dn = (k - 3) / 2; uint8_t d[8];
-  for (int i = 0; i < dn; i++) d[i] = (uint8_t)((hv(s[3 + 2 * i]) << 4) | hv(s[4 + 2 * i]));
+static void lsFrame(uint32_t id32, const uint8_t* d, int dn) {       // one CAN frame (11-bit ID) from the bus
+  uint16_t id = (uint16_t)id32;
   if (listenMode == 0 && id != 0x202) return;
+  if (dn > 8) dn = 8;
   lsTotal = lsTotal + 1; lsWin++;
   if (listenMode == 0) { lsLast.id = id; lsLast.dn = (uint8_t)dn; memcpy(lsLast.d, d, dn); lsLast.n = 1; return; }
   int i = 0; while (i < lsTabN && lsTab[i].id != id) i++;
@@ -911,40 +890,33 @@ static void lsSecond() {                                             // once per
   for (int i = 0; i < lsTabN; i++) lsTab[i].n = 0;
 }
 static void doListen() {
-  uint8_t g = listenGen, mode = listenMode;
+  uint8_t g = listenGen;
   listenSt = 1; lsTotal = 0; lsRate = 0; lsWin = 0; lsTabN = 0; lsTopN = 0; lsDistinct = 0; lsBuf = 0; lsLast.n = 0; lsLast.dn = 0; lsStart = millis();
-  elmQuery("ATH1", 800);                                             // frames with their ID
-  if (mode == 0) elmQuery("ATCRA202", 800);                          // only the engine data frame (Mazda 3 2017 layout: RPM, speed, pedal)
-  while (linkAvail()) linkRead();
-  linkSend("ATMA");
+  bool k250 = protoNum == 8;
+  if (!canStart(k250, false, false, false)) { listenSt = 4; return; }   // every frame of the bus, no filter
   listenSt = 2;
-  char ln[40]; int k = 0; uint32_t tWin = millis();
+  uint32_t tWin = millis(), miss0 = 0; twai_status_info_t st;
+  if (twai_get_status_info(&st) == ESP_OK) miss0 = st.rx_missed_count + st.rx_overrun_count;
   while (listenWant && g == listenGen && !abortWait()) {
-    bool got = false;
-    while (linkAvail()) {
-      char c = (char)linkRead(); got = true;
-      if (c == '\r' || c == '\n') { if (k) lsLine(ln, k); k = 0; }
-      else if (c != ' ' && c != '>') { if (k < 38) ln[k++] = c; else k = 39; }
-    }
+    twai_message_t m; esp_err_t e = twai_receive(&m, pdMS_TO_TICKS(5));
+    if (e == ESP_OK) { if (!m.extd && !m.rtr) lsFrame(m.identifier, m.data, m.data_length_code); }
+    else if (e != ESP_ERR_TIMEOUT) vTaskDelay(1);
     uint32_t t = millis();
-    if (t - tWin >= 1000) { tWin = t; lsSecond(); }
-    if (!got) vTaskDelay(1);
+    if (t - tWin >= 1000) {
+      tWin = t; lsSecond();
+      if (twai_get_status_info(&st) == ESP_OK && st.rx_missed_count + st.rx_overrun_count > miss0) lsBuf = 1;     // the controller dropped frames: busy bus
+    }
   }
-  if (!linkIsUp()) return;
-  linkSend("");                                                      // any character stops the monitor
-  uint32_t t0 = millis(); bool prompt = false;
-  while (millis() - t0 < 1500 && linkIsUp()) { if (linkAvail()) { if (linkRead() == '>') { prompt = true; break; } } else vTaskDelay(1); }
-  if (!prompt) { linkDown(); return; }                               // the adapter does not come back: reconnect (the normal start-up runs again)
-  elmQuery("ATCRA", 800); elmQuery("ATAR", 800); elmQuery("ATH0", 800);   // back to what the polling expects
+  canStart(k250, false, false, true);                                // back to what the polling expects (only the ECU answers in)
   listenSt = 0;
 }
 
 // ---------- Honda K-line, UART straight to a K-line board (v1.0.13) ----------
 #ifndef KL_RX
-#define KL_RX 22                                                     // K-line board TX -> here (the board's 5 V output through a divider: this pin is 3.3 V)
+#define KL_RX 22                                                     // K-line module TX -> here (the module's 3.3 V logic output; GPIO22 = CN1 yellow/blue wire)
 #endif
 #ifndef KL_TX
-#define KL_TX 27                                                     // here -> K-line board RX
+#define KL_TX 27                                                     // here -> K-line module RX
 #endif
 static uint8_t klT11[24]; static volatile uint8_t klT11n = 0;        // the last live table (bytes after "71 11"), as the ECU sent it
 static uint8_t klId[10]; static volatile uint8_t klIdN = 0;          // ECU id (table 0x00)
@@ -955,8 +927,7 @@ static volatile uint8_t klSt = 0;                                    // 0 off, 1
 static bool klUp = false;
 struct KlLive { int rpm, spd, ect, iat, map; float tps, batt, inj, ign; bool injOk, ignOk; };
 static bool mfbActive();
-static bool appRxPending();
-static bool klAbort() { return linkMode != 1 || demoMode || scanReq || reconnectReq || mfbActive() || Serial.available() > 0 || appRxPending(); }       // the Jet Honda APP wants the line (or its first bytes are waiting): the gauge steps back
+static bool klAbort() { return linkMode != 1 || demoMode || reconnectReq || mfbActive() || Serial.available() > 0; }       // the Jet Honda APP wants the line (or its first bytes are waiting): the gauge steps back
 static void klOpen() { if (!klUp) { Serial2.begin(10400, SERIAL_8N1, KL_RX, KL_TX); klUp = true; } while (Serial2.available()) Serial2.read(); }
 static void klClose() { if (klUp) { Serial2.end(); klUp = false; } pinMode(KL_TX, OUTPUT); digitalWrite(KL_TX, HIGH); }     // the TX pin rests high: a floating pin must not pull the K line down
 static void klWake() {                                               // K line low for 70 ms, then high for 130 ms: the ECU starts to listen
@@ -1013,8 +984,8 @@ static bool klDecode(const uint8_t* v, int n, KlLive& o) {           // table 0x
   o.ignOk = n >= 17; o.ign = o.ignOk ? v[16] / 2.0f - 64.0f : 0;
   return true;
 }
-static void klPut(uint8_t pid, float v, uint32_t t) { if (plausible(pid, v)) { pv[pid] = v; page[pid] = t; } }
-static void klStore(const KlLive& o) {                               // the gauge's own PIDs: the same screens as with an ELM327
+static void klPut(uint8_t pid, float v, uint32_t t) { if (plausible(pid, v)) { pv[pid] = v; page[pid] = t; if (pid == 0x0C || pid == 0x0D) dataSeq = dataSeq + 1; } }
+static void klStore(const KlLive& o) {                               // the gauge's own PIDs: the same screens as on an OBD-II car
   uint32_t t = millis();
   klPut(0x0C, (float)o.rpm, t); klPut(0x0D, (float)o.spd, t); klPut(0x05, (float)o.ect, t); klPut(0x0F, (float)o.iat, t);
   klPut(0x0B, (float)o.map, t); klPut(0x11, fminf(o.tps, 100.0f), t); klPut(0x42, o.batt, t);
@@ -1030,8 +1001,6 @@ static void klStore(const KlLive& o) {                               // the gaug
 // else the screens show: PIDS 0x23 (all PIDs), TRIP 0x24 (trip, per-minute history, peaks), INFO 0x25 (link, settings, tiles, VIN / ECU / monitors), CODES 0x26 (DTCs + freeze frame), GRAPH 0x27.
 enum { MFB_PING = 1, MFB_WAKE = 2, MFB_TXRX = 3, MFB_SENSE = 4, MFB_FLIST = 0x13, MFB_SENSORS = 0x20, MFB_LIVE = 0x21, MFB_LOGGET = 0x22, MFB_PIDS = 0x23, MFB_TRIP = 0x24, MFB_INFO = 0x25, MFB_CODES = 0x26, MFB_GRAPH = 0x27 };
 #define MFB_ID "JET SMART GAUGE " FW_VERSION
-static volatile uint8_t mfbVia = 0;                                  // the link of the frame being answered: 0 = USB, 1 = Bluetooth LE
-static void appBleSend(const uint8_t* b, uint16_t n);
 static uint8_t mfbB[300]; static uint16_t mfbN = 0;
 static volatile uint32_t mfbAt = 0, mfbHold = 0, mfbSeenAt = 0, mfbFrames = 0; static volatile uint16_t mfbRn = 0; static volatile bool mfbSeen = false;
 static SemaphoreHandle_t mfbMx = nullptr;                              // one reader of the USB port at a time (obdTask in the K-line mode, mfbTask otherwise)
@@ -1042,12 +1011,6 @@ static void mfbReply(uint8_t type, uint8_t st, const uint8_t* d = nullptr, uint1
   uint8_t h[6]; uint16_t L = (uint16_t)(n + 1);
   h[0] = 0x55; h[1] = 0xAA; h[2] = (uint8_t)(type | 0x80); h[3] = (uint8_t)(L & 255); h[4] = (uint8_t)(L >> 8); h[5] = st;
   uint8_t x = h[2] ^ h[3] ^ h[4] ^ h[5]; for (uint16_t i = 0; i < n; i++) x ^= d[i];
-  if (mfbVia == 1) {                                                  // asked over Bluetooth LE: the whole frame goes back the same way (cut into notifications there)
-    static uint8_t ob[300];
-    if (n <= sizeof ob - 7) { memcpy(ob, h, 6); if (n) memcpy(ob + 6, d, n); ob[6 + n] = x; appBleSend(ob, (uint16_t)(7 + n)); return; }
-    uint8_t* fb = (uint8_t*)malloc(7 + (size_t)n); if (!fb) return;                      // a big answer (the AFR map): a buffer for this one frame
-    memcpy(fb, h, 6); memcpy(fb + 6, d, n); fb[6 + n] = x; appBleSend(fb, (uint16_t)(7 + n)); free(fb); return;
-  }
   Serial.write(h, 6); if (n) Serial.write(d, n); Serial.write(x);
 }
 static void mfbWatch(const uint8_t* r, int L) {                      // an ECU answer on its way to the app: table 0x11 feeds the gauge's screens, table 0x00 the ECU id (K-line mode only)
@@ -1081,7 +1044,6 @@ static void mfbHandle(uint8_t type, const uint8_t* p, uint16_t n) {
     default: mfbReply(type, 2);                                       // files: not on this gauge
   }
 }
-static uint8_t mfbB2[300]; static uint16_t mfbN2 = 0;                  // the Bluetooth stream has its own frame buffer: the two links can never mix their bytes
 static void mfbParse(uint8_t* B, uint16_t& N, uint8_t v) {
   if (N == 0) { if (v == 0x55) B[N++] = v; return; }
   if (N == 1) { if (v == 0xAA) B[N++] = v; else if (v != 0x55) N = 0; return; }
@@ -1097,92 +1059,15 @@ static void mfbParse(uint8_t* B, uint16_t& N, uint8_t v) {
     }
   }
 }
-static void mfbFeed(uint8_t v) { mfbVia = 0; mfbParse(mfbB, mfbN, v); }
-
-// ---------- Jet Honda APP over Bluetooth LE (Nordic UART service: the app already knows it as a Smart Gauge) ----------
-// The gauge is the BLE peripheral; the phone writes MFB-LINK frames to the RX characteristic and gets the answers as notifications on TX. The phone never touches the ELM327
-// or the K wire by itself: it asks the gauge. (The ELM327 link, Classic or BLE, is the gauge's own and keeps its own BLE client in the same stack.)
-#ifndef UPD_BUILD
-#define APP_NUS_SVC "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
-#define APP_NUS_RX  "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
-#define APP_NUS_TX  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
-#define APP_BLE_MIN_HEAP 100000                                           // free heap needed before the BLE stack is started just for the phone
-static BLEServer* appSrv = nullptr; static BLECharacteristic* appTx = nullptr;
-static volatile bool appConn = false; static volatile uint16_t appMtu = 23, appConnId = 0; static bool appAdv = false;
-static uint8_t appRx[768]; static volatile uint16_t appH = 0, appT = 0;     // what the phone wrote (BLE task) -> mfbPoll
-static portMUX_TYPE appMux = portMUX_INITIALIZER_UNLOCKED;
-static bool appRxPending() { return appH != appT; }
-static void appRxClear() { portENTER_CRITICAL(&appMux); appH = 0; appT = 0; portEXIT_CRITICAL(&appMux); mfbN2 = 0; }
-static uint32_t appTryAt = 0;                                            // when the phone server was last tried (a failed try waits 20 s)
-static void appBleLost() { appSrv = nullptr; appTx = nullptr; appConn = false; appAdv = false; appTryAt = 0; appRxClear(); }     // the BLE stack was restarted: the server is gone
-class AppSrvCb : public BLEServerCallbacks {
-  void onConnect(BLEServer* s, esp_ble_gatts_cb_param_t* p) override {
-    appConn = true; appMtu = 23; appConnId = p->connect.conn_id; appAdv = false; appRxClear();
-    s->updateConnParams(p->connect.remote_bda, 24, 40, 0, 500);          // 30-50 ms between connection events: air time is left for the Classic link to the ELM327
-  }
-  void onDisconnect(BLEServer*) override { appConn = false; appMtu = 23; appAdv = false; appRxClear(); }                 // appBleTick advertises again
-  void onMtuChanged(BLEServer*, esp_ble_gatts_cb_param_t* p) override { appMtu = p->mtu.mtu; }
-};
-class AppRxCb : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* c) override {                           // BLE task: only store the bytes, mfbPoll answers them
-    std::string v = c->getValue();
-    portENTER_CRITICAL(&appMux);
-    for (size_t i = 0; i < v.size(); i++) { uint16_t nx = (uint16_t)((appH + 1) % sizeof appRx); if (nx == appT) break; appRx[appH] = (uint8_t)v[i]; appH = nx; }
-    portEXIT_CRITICAL(&appMux);
-  }
-};
-static void appBlePump() {                                                // inside mfbPoll: the bytes of the phone go through the BLE frame buffer
-  for (;;) {
-    uint8_t t[32]; int n = 0;
-    portENTER_CRITICAL(&appMux); while (n < 32 && appT != appH) { t[n++] = appRx[appT]; appT = (uint16_t)((appT + 1) % sizeof appRx); } portEXIT_CRITICAL(&appMux);
-    if (!n) break;
-    for (int i = 0; i < n; i++) { mfbVia = 1; mfbParse(mfbB2, mfbN2, t[i]); }
-  }
-  mfbVia = 0;
-}
-static void appBleSend(const uint8_t* b, uint16_t n) {                   // one frame = a few notifications (at most MTU - 3 bytes each, 20 until the phone asks for more)
-  if (!appConn || !appTx) return;
-  uint16_t chunk = appMtu > 23 ? (uint16_t)(appMtu - 3) : 20; if (chunk > 180) chunk = 180;
-  for (uint16_t o = 0; o < n && appConn; o = (uint16_t)(o + chunk)) { uint16_t c = (uint16_t)min<int>(chunk, n - o); appTx->setValue((uint8_t*)(b + o), c); appTx->notify(); vTaskDelay(n > 400 ? 12 : 3); }
-}
-static void appBleTick() {                                                // obdTask (both modes): starts / stops the phone link, keeps it advertising while nobody is connected
-  if (!appBleOn) {                                                        // switched off: no advertising, a connected phone is let go (the BLE stack itself stays as it is)
-    if (appSrv && appAdv) { BLEDevice::getAdvertising()->stop(); appAdv = false; }
-    if (appSrv && appConn) appSrv->disconnect(appConnId);
-    return;
-  }
-  if (!appSrv) {
-    uint32_t now = millis(); if (appTryAt && now - appTryAt < 20000) return;
-    appTryAt = now ? now : 1;
-    if (!bleReady && ESP.getFreeHeap() < APP_BLE_MIN_HEAP) return;        // not enough memory for the BLE stack: try again in 20 s
-    bleUp(); if (!bleReady) return;
-    appSrv = BLEDevice::createServer(); appSrv->setCallbacks(new AppSrvCb());
-    BLEService* sv = appSrv->createService(APP_NUS_SVC);
-    appTx = sv->createCharacteristic(APP_NUS_TX, BLECharacteristic::PROPERTY_NOTIFY); appTx->addDescriptor(new BLE2902());
-    BLECharacteristic* rx = sv->createCharacteristic(APP_NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR); rx->setCallbacks(new AppRxCb());
-    sv->start();
-    BLEAdvertising* adv = BLEDevice::getAdvertising(); adv->addServiceUUID(APP_NUS_SVC); adv->setScanResponse(true);
-    appAdv = false;
-  }
-  if (!appConn && !appAdv) { BLEDevice::getAdvertising()->start(); appAdv = true; }
-}
-#else
-static volatile bool appConn = false;                                     // the updater image has no Bluetooth: tiny stand-ins
-static bool appRxPending() { return false; }
-static void appBlePump() {}
-static void appBleSend(const uint8_t*, uint16_t) {}
-static void appBleTick() {}
-static void appBleLost() {}
-#endif
+static void mfbFeed(uint8_t v) { mfbParse(mfbB, mfbN, v); }
 
 static void mfbPoll() {
   bool lk = mfbMx && xSemaphoreTake(mfbMx, 0) == pdTRUE;
   if (mfbMx && !lk) return;                                           // the other task is serving the app right now
   while (Serial.available()) mfbFeed((uint8_t)Serial.read());
-  appBlePump();                                                       // ... and what the phone wrote over Bluetooth LE
   if (lk) xSemaphoreGive(mfbMx);
 }
-static void mfbTask(void*) { for (;;) { if (linkMode != 1) mfbPoll(); vTaskDelay(2); } }       // car mode: obdTask is busy with the ELM327, so the app link has its own little task
+static void mfbTask(void*) { for (;;) { if (linkMode != 1) mfbPoll(); vTaskDelay(2); } }       // car mode: obdTask is busy with the car, so the app link has its own little task
 
 static bool klConnect() {                                            // wake, ping, ECU id (the live table is accepted too): all within a few seconds, or the ECU goes back to sleep
   uint8_t r[44], p = 0x72, o[24];
@@ -1202,8 +1087,8 @@ static void klHexStr(char* d, size_t cap, const uint8_t* b, int n) { size_t k = 
 static void klRun() {                                                // obdTask: this is the whole link while the K-line mode is on
   linkDown(); reconnectReq = false; klSt = 0; linkState = 1;
   bool linked = false; int misses = 0; uint16_t rn = 0; uint32_t tRate = millis();
-  while (linkMode == 1 && !scanReq && !reconnectReq) {
-    mfbPoll(); appBleTick();
+  while (linkMode == 1 && !reconnectReq) {
+    mfbPoll();
     uint32_t now = millis();
     if (mfbActive()) {                                               // the Jet Honda APP has the line: answer it, keep off the K wire, count what it reads
       linked = false;
@@ -1220,7 +1105,7 @@ static void klRun() {                                                // obdTask:
       memset(psup, 0, sizeof psup);
       { static const uint8_t KP[] = {0x0C, 0x0D, 0x05, 0x0F, 0x0B, 0x11, 0x42}; for (unsigned i = 0; i < sizeof KP; i++) psup[KP[i]] = true; }
       protoNum = 0; cntOk = true; multiOk = false; kMulti = false; resetPollState(); obdRpmMs = 0;
-      ecuHybrid = false; ecuDieselKnown = true; ecuDiesel = false; mil = false; dtcCount = 0; monValid = false; vinPending = false; ftState = 0; klRate = 0;
+      ecuHybrid = false; ecuDieselKnown = true; ecuDiesel = false; mil = false; dtcCount = 0; monValid = false; vinPending = false; klRate = 0;
       klSt = 2; linkState = 2; linked = true; misses = 0; rn = 0; tRate = now;
     }
     if (req) {                                                       // the code / freeze / ECU info pages: only the ECU info is available on this link
@@ -1287,28 +1172,6 @@ static int nextWanted(int& rr, int tier) {
   return -1;
 }
 
-static uint32_t autoAt = 0;
-static void autoPick() {
-  doScan();
-  if (btBrowsing || selAddr[0]) return;                  // the owner is on the Bluetooth page / has picked one meanwhile
-  int nObd = 0, top = -999, second = -999, bi = -1; BtDev best; memset(&best, 0, sizeof best);
-  portENTER_CRITICAL(&btMux);
-  for (int i = 0; i < btCount; i++) if (btList[i].obd) {
-    nObd++; int r = btList[i].rssi;
-    if (r > top) { second = top; top = r; bi = i; } else if (r > second) second = r;
-  }
-  if (bi >= 0) best = btList[bi];
-  portEXIT_CRITICAL(&btMux);
-  if (bi < 0 || (nObd > 1 && top - second < 8)) return;  // none, or several that are about equally close: the owner picks
-  portENTER_CRITICAL(&btMux);
-  if (!selAddr[0]) {
-    memcpy(selAddr, best.addr, sizeof selAddr); strcpy(selName, best.name[0] ? best.name : best.addr);
-    selBle = best.ble; selAType = best.atype; bleTry = 0; selGen = selGen + 1; pinIdx = 0; pinOk = false;
-  }
-  portEXIT_CRITICAL(&btMux);
-  carBuf[0] = 0; vinBuf[0] = 0; pinDirty = true;         // loop() saves the choice
-}
-
 static void pollOther(int& rrFg, int& rrBg, bool bg, int& fails) {   // one PID that is not RPM/speed: the ones on screen first, background ones (alerts, trip, graphs) in between
   int p = nextWanted(bg ? rrBg : rrFg, bg ? 1 : 2);
   if (p < 0) p = nextWanted(bg ? rrFg : rrBg, bg ? 2 : 1);
@@ -1317,50 +1180,24 @@ static void pollOther(int& rrFg, int& rrBg, bool bg, int& fails) {   // one PID 
 void obdTask(void*) {
   int rrFg = 0, rrBg = 0, fails = 0, iter = 0; uint32_t lastMil = 0;
   for (;;) {
-    appBleTick();
-    if (scanReq) { scanReq = false; doScan(); continue; }
-    if (linkMode == 1) { klRun(); continue; }                       // Honda K-line board: no Bluetooth, no ELM327
-    if (demoMode || !selAddr[0]) {            // demo, or OBD mode with no adapter chosen yet
-      linkDown();
-      linkState = demoMode ? 0 : 3;
-      if (!demoMode && !btBrowsing && millis() > 2500 && (autoAt == 0 || millis() - autoAt > 25000)) {   // nothing chosen yet: search by itself (first time, then every 25 s)
-        autoAt = millis(); linkState = 1; autoPick(); if (!selAddr[0]) linkState = 3;
-        continue;
-      }
-      vTaskDelay(200); continue;
-    }
+    if (linkMode == 1) { klRun(); continue; }                       // Honda K-line board: the table protocol
+    if (demoMode) { linkDown(); linkState = 0; vTaskDelay(200); continue; }
     if (reconnectReq) { reconnectReq = false; linkDown(); }
     if (!linkIsUp()) {
       linkState = 1;
-      char sa[18]; bool sb; uint8_t st; uint32_t gen;
-      portENTER_CRITICAL(&btMux); memcpy(sa, selAddr, sizeof sa); sb = selBle; st = selAType; gen = selGen; portEXIT_CRITICAL(&btMux);
-      bool ok = linkConnect(sa, sb, st);
-      if (!ok) {
-        if (!sb && !pinOk && gen == selGen) pinIdx = (pinIdx + 1) % NPINS;   // wrong PIN? the next common one is tried on the next attempt
-        if (!scanReq && !reconnectReq) vTaskDelay(1500);
-        continue;
-      }
-      if (demoMode || scanReq || reconnectReq) continue;
-      if (!elmInit()) {
-        if (sb && !elmAlive && gen == selGen) bleTry = bleTry + 1;      // silent: try the next GATT candidate (an ELM that talks but has no car yet is not a reason)
-        if (!(scanReq || reconnectReq || demoMode)) { linkDown(); vTaskDelay(2000); }
-        continue;
-      }
-      if (!sb && gen == selGen && (!pinOk || pinIdx != pinSaved)) { pinOk = true; pinDirty = true; }   // this PIN works: remember it
-      discoverPids(); detectVehicle(); ftBegin(); fails = 0; iter = 0; linkState = 2; lastMil = millis();
+      if (!elmInit()) { linkDown(); if (!reconnectReq && !demoMode) vTaskDelay(300); continue; }            // nothing found yet: the sweep is repeated (ignition off, bus asleep)
+      discoverPids(); detectVehicle(); fails = 0; iter = 0; linkState = 2; lastMil = millis();
     }
-    while (!demoMode && linkIsUp() && fails < 8 && !scanReq && !reconnectReq) {
-      appBleTick();
+    while (!demoMode && linkIsUp() && fails < 8 && !reconnectReq && linkMode == 0) {
       if (req == 1) { req = 0; doReadCodes(); }
       else if (req == 2) { req = 0; doClearCodes(); }
       else if (req == 3) { req = 0; doFreeze(); }
       else if (req == 4) { req = 0; doEcuInfo(); }
       if (listenWant && !demoMode) {
-        if (protoNum == 6 || protoNum == 8) { doListen(); fails = 0; lastMil = millis(); continue; }      // 11-bit CAN: the polling waits while the page listens
+        if (protoNum == 6 || protoNum == 8) { doListen(); fails = 0; lastMil = millis(); continue; }      // 11-bit CAN: the polling waits while the page listens (every frame of the bus is counted)
         listenSt = 4;                                                                                    // anything else: nothing to listen to, the polling goes on
       }
       iter++; iterNow = (uint32_t)iter;
-      uint16_t ftA0 = ftAsk, ftS0 = ftSilent;
       { uint8_t cp = crpPid(); crpFastPid = (cp && psup[cp] && want[cp] == 2 && (int32_t)(iterNow - pskip[cp]) >= 0) ? cp : 0; }
       thrFast = 0;
       if (multiOk && protoNum >= 6) {                                                       // CAN: the pedal (else the throttle) on screen travels with RPM in every request; K-line has no room for it
@@ -1374,7 +1211,7 @@ void obdTask(void*) {
         ids[cnt++] = 0x0C; ids[cnt++] = 0x0D;
         if (crpFastPid && pidLen(crpFastPid)) ids[cnt++] = crpFastPid;                      // the rail pressure on screen: in every request
         if (thrFast) ids[cnt++] = thrFast;                                                  // so is the pedal / throttle (at most 2 pinned in all: 2 places stay for the rotation)
-        int nOther = 6 - cnt;
+        int nOther = (int)multiMax - cnt; if (nOther < 0) nOther = 0;
         for (int k = 0; k < nOther; k++) {
           bool bg = (k == nOther - 1);
           int p = nextWanted(bg ? rrBg : rrFg, bg ? 1 : 2);
@@ -1404,12 +1241,11 @@ void obdTask(void*) {
           else pollOther(rrFg, rrBg, iter % 4 == 3 && k == bgk, fails);                // on-screen PIDs 3 rounds out of 4, background ones in between
         }
       }
-      ftWatch((uint16_t)(ftAsk - ftA0), (uint16_t)(ftSilent - ftS0));
       if (millis() - lastMil > (protoNum >= 6 ? 2000u : 4000u)) { pollPid(0x01, fails); lastMil = millis(); }   // warning lamp / readiness bits (K-line: every request counts, so less often)
-      vTaskDelay(1);
+      if ((iter & 7) == 0) vTaskDelay(1); else taskYIELD();           // the bus calls wait for the car themselves; a breath for the idle task now and then
     }
     linkDown();
-    linkState = 1; if (!scanReq && !reconnectReq) vTaskDelay(300);
+    linkState = 1; if (!reconnectReq) vTaskDelay(300);
   }
 }
 
@@ -1835,7 +1671,7 @@ static void subHeader(StrId title, StrId rightId, bool hasRight) {
   chipBox(9, 4, 64, 20, false); chevron(22, 14, -1, T.text); lab(S_BACK, LB_BTNM, 46, chipBy(4, 20), T.text, AL_C, 44);
   lab(title, LB_TTL, 160, thai ? 22 : 20, T.text, AL_C, 150);
   if (hasRight) chipId(rightId, 247, 4, 64, 20, false);
-  if (mfbLinked() || appConn) {                                                   // the Jet Honda APP is on the USB port / connected over BLE: the mark sits left of the right chip, or of the version text on the setup pages
+  if (mfbLinked()) {                                                   // the Jet Honda APP is on the USB port: the mark sits left of the right chip, or of the version text on the setup pages
     bool ver = title == S_CRPCAL || title == S_CRPCALT;
     appSyncMark(hasRight || title == S_SETUP2 ? 232.0f : ver ? 311.0f - textW(F_LM, FW_VERSION) - 14.0f : 299.0f, 14.0f);
   }
@@ -2083,7 +1919,7 @@ static void graphSample() {
 static void loadPrefs() {
   prefs.begin("gauge", true);
   firstRun = !prefs.isKey("inv");
-  thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
+  thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true);
   shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80); int th = prefs.getInt("theme", 0);
   dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0);
 #ifdef TFT_INVERSION_ON
@@ -2091,13 +1927,10 @@ static void loadPrefs() {
 #else
   invScreen = prefs.getBool("inv", false);
 #endif
-  linkMode = prefs.getUChar("lmode", 0) == 1 ? 1 : 0;
-  { String fb = prefs.getString("ftbad", ""); strncpy(ftBadAddr, fb.c_str(), sizeof ftBadAddr - 1); ftBadAddr[sizeof ftBadAddr - 1] = 0; }
+  linkMode = prefs.getUChar("lmode", 0) == 1 ? 1 : 0; canPinSel = prefs.getUChar("canpin", 0) == 1 ? 1 : 0;
   vehModel = prefs.getInt("veh", -1); lastProto = prefs.getInt("proto", 0); userProto = prefs.getInt("uproto", 0); unitL100 = prefs.getBool("unitl", false); slotsCustom = prefs.getBool("slc", false);
   flipScr = prefs.getBool("flip", false); autoBike = prefs.getBool("abike", false); autoModel = prefs.getInt("amodel", -1);
   nvmap = prefs.getInt("nvmap", 0); if (nvmap < 0 || nvmap > 8 || prefs.getBytes("vmap", vmap, sizeof vmap) != sizeof vmap) nvmap = 0;
-  String ba = prefs.getString("btaddr", ""), bn = prefs.getString("btname", "");
-  int bk = prefs.getInt("btkind", 0), bp = prefs.getInt("btpin", 0); bool bo = prefs.getBool("btpinok", false);
   uint8_t s[6]; if (prefs.getBytes("slots", s, 6) == 6) { bool good = true; for (int i = 0; i < 6; i++) if (s[i] >= NMET) good = false; if (good) memcpy(slots, s, 6); }
   peaksClear(pkA); { Peaks tmp; if (prefs.getBytes("pkall", &tmp, sizeof tmp) == sizeof tmp) pkA = tmp; }
   prefs.end();
@@ -2112,28 +1945,21 @@ static void loadPrefs() {
   if (vehModel < -1 || vehModel >= NMODEL) vehModel = -1;
   if (autoModel < -1 || autoModel >= NMODEL) autoModel = -1;
   for (int i = 0; i < nvmap; i++) { vmap[i].c[5] = 0; if (vmap[i].m >= NMODEL) vmap[i].m = 0; }
-  if (lastProto < 0 || lastProto > 9) lastProto = 0;
-  if (userProto < 0 || userProto > 9) userProto = 0;
-  uint8_t tmp6[6];
-  pinIdx = pinSaved = (bp >= 0 && bp < NPINS) ? bp : 0; pinOk = bo;
-  if (ba.length() == 17 && parseAddr(ba.c_str(), tmp6)) {
-    strncpy(selAddr, ba.c_str(), sizeof selAddr - 1); cleanName(selName, sizeof selName, bn.c_str());
-    selBle = bk >= 1 && bk <= 5; selAType = selBle ? (uint8_t)(bk - 1) : 0;
-  }
+  if (lastProto < 3 || lastProto > 9) lastProto = 0;                 // the J1850 buses (1, 2) of the old ELM327 days are gone
+  if (userProto < 3 || userProto > 9) userProto = 0;
 }
 static void savePrefs() {
   prefs.begin("gauge", false);
-  prefs.putBool("thai", thai); prefs.putBool("warn", warnOn); prefs.putBool("park", parkOn); prefs.putBool("colr", colorful); prefs.putBool("afrrec", afrRec); prefs.putBool("appble", appBleOn); prefs.putUChar("dmain", dashMain);
+  prefs.putBool("thai", thai); prefs.putBool("warn", warnOn); prefs.putBool("park", parkOn); prefs.putBool("colr", colorful); prefs.putBool("afrrec", afrRec); prefs.putUChar("dmain", dashMain);
   prefs.putInt("shift", shiftRpm); prefs.putInt("theme", theme); prefs.putInt("bright", bright); prefs.putBytes("slots", slots, 6); prefs.putBool("slc", slotsCustom);
   prefs.putInt("tank", tankL); prefs.putInt("fcal", fuelCal); prefs.putInt("crpfs2", crpFs); prefs.putInt("crpv0", crpV0); prefs.putInt("crptrim", crpTrim); prefs.putInt("crpsrc", crpSrc); prefs.putBool("inv", invScreen); prefs.putInt("veh", vehModel); prefs.putInt("proto", lastProto); prefs.putInt("uproto", userProto);
   prefs.putBool("unitl", unitL100);
   prefs.putBool("flip", flipScr); prefs.putBool("abike", autoBike); prefs.putInt("amodel", autoModel);
   prefs.putInt("nvmap", nvmap); prefs.putBytes("vmap", vmap, sizeof vmap);
-  prefs.putString("btaddr", selAddr); prefs.putString("btname", selName); prefs.putString("ftbad", ftBadAddr); prefs.putUChar("lmode", linkMode);
-  prefs.putInt("btkind", selBle ? 1 + selAType : 0); prefs.putInt("btpin", pinIdx); prefs.putBool("btpinok", pinOk);
+  prefs.putUChar("lmode", linkMode); prefs.putUChar("canpin", canPinSel);
   prefs.putBytes("pkall", &pkA, sizeof pkA);
   prefs.end();
-  pinSaved = pinIdx; firstRun = false;
+  firstRun = false;
 }
 static void applyBright() { ledcWrite(0, map(bright, 0, 100, 5, 255)); }
 static void applyInvert() { tft.invertDisplay(invScreen); }
@@ -2141,7 +1967,7 @@ static void applyInvert() { tft.invertDisplay(invScreen); }
 // =====================================================================================
 //  Screens
 // =====================================================================================
-enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BT, PG_VEH, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN };
+enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BUS, PG_VEH, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN };
 static Page scr = PG_SPLASH;
 static bool redraw = true;
 static void applyFlip() { tft.setRotation(flipScr ? 3 : 1); invalidatePanel(); redraw = true; }      // the picture is turned 180 degrees; every band is sent again
@@ -2277,14 +2103,14 @@ static void topBar(float rpm) {
   bool linkOk = linkState == 2;
   uint16_t dc = linkOk ? T.good : T.warn;
   discA(14, 13, 4.6f, dc, 41); discA(14, 13, 3.6f, dc, 71); disc(14, 13, 2.5f, dc);
-  StrId sid = linkState == 2 ? S_CONNECTED : linkState == 1 ? S_CONNECTING : S_SELDEV;
+  StrId sid = linkState == 2 ? S_CONNECTED : S_CONNECTING;
   if (demoMode) txt(F_LM, "DEMO", 22, 16, T.warn);                                    // the simulated car: amber, so it is never taken for the real one
-  else if (linkState == 2) txt(F_LM, linkMode == 1 ? "K-LINE" : selBle ? "OBD BLE" : "OBD BT", 22, 16, T.dim);
+  else if (linkState == 2) txt(F_LM, linkMode == 1 ? "K-LINE" : "OBD-II", 22, 16, T.dim);
   else lab(sid, LB_SM, 22, thai ? 17 : 16, T.dim);
   const char* pn = linkState == 2 ? (linkMode == 1 ? "HONDA" : protoName(protoNum)) : "";
   const char* rt = pn[0] ? pn : linkState != 2 ? FW_VERSION : "";               // right side: the bus / protocol, or the firmware version while there is no link
   if (rt[0]) txt(F_LM, rt, 311, 16, T.dim, AL_R);
-  if (mfbLinked() || appConn) {                                                 // the Jet Honda APP is on the USB port / connected over BLE: the sync icon (it turns while the app is asking), and "APP" when there is room
+  if (mfbLinked()) {                                                 // the Jet Honda APP is on the USB port: the sync icon (it turns while the app is asking), and "APP" when there is room
     uint16_t ic = mfbBusy() ? T.accL : T.dim; int rw = rt[0] ? textW(F_LM, rt) : 0;
     float icx = 311.0f - rw - (rw ? 14.0f : 8.0f);
     appSyncMark(icx, 12.0f);
@@ -2294,7 +2120,6 @@ static void topBar(float rpm) {
   char nm[32]; carName(nm, sizeof nm);
   if (nm[0]) { char t[32]; if (textW(F_UM, nm) > 150) fitText(t, sizeof t, nm, F_UM, 150); else strcpy(t, nm); txt(F_UM, t, 160, 16, T.accL, AL_C); }
   else if (!demoMode && linkState == 2) lab(S_UNKNOWN, LB_BTNM, 160, thai ? 17 : 16, T.dim, AL_C);
-  else if (!demoMode && linkMode == 0 && linkState == 1 && selName[0]) { char t[32]; fitText(t, sizeof t, selName, F_UM, 150); txt(F_UM, t, 160, 16, T.dim, AL_C); }
   shiftStrip(rpm);
 }
 // mode chips on the first row of the Data / Trip / Codes pages
@@ -2403,7 +2228,7 @@ static float derivedVal(int s, bool& ok) {                      // K-line mode: 
   ok = false; return 0;
 }
 static const ModeChip DATA_MODES[4] = {{S_MAIN, 9, 44}, {S_ALLPID, 57, 58}, {S_CRPLOG, 119, 64}, {S_AFRLOG, 187, 64}};
-static int dataChips() { return linkMode == 1 ? 2 : 4; }          // the CRP / AFR logs read the car through the ELM327: not offered on the K-line
+static int dataChips() { return linkMode == 1 ? 2 : 4; }          // the CRP / AFR logs read the car over OBD-II: not offered in the Honda K-line mode
 static void fuelTag() {                                         // Petrol / Diesel / Hybrid: green = read from the car (ECU), grey = from the chosen model until the car has answered
   StrId id = vehDiesel() ? S_FUELD : vehHybrid() ? S_FUELH : S_FUELP;
   lab(id, LB_TILE, 311, thai ? 48 : 46, vehFromEcu() ? T.good : T.dim, AL_R);
@@ -2652,10 +2477,10 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
   }
   if (type == MFB_INFO) {                                             // link, settings, the six dash tiles, vehicle, ECU info, readiness monitors
     uint8_t* o = mfbO; int m = 0; char b[32]; int em = effModel();
-    o[0] = 1; o[1] = linkMode; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (appConn ? 64 : 0) | (monValid ? 128 : 0));
+    o[0] = 1; o[1] = linkMode; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (monValid ? 128 : 0));
     o[3] = (uint8_t)protoNum; o[4] = (uint8_t)constrain((int)dtcCount, 0, 255); o[5] = (uint8_t)codeState;
     mP16(o, 6, em >= 0 ? em : 65535); mP16(o, 8, shiftRpm); o[10] = (uint8_t)constrain(tankL, 0, 255); o[11] = (uint8_t)constrain(fuelCal, 0, 255); o[12] = (uint8_t)constrain(bright, 0, 255); o[13] = (uint8_t)theme;
-    o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0) | (appBleOn ? 128 : 0));
+    o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0));
     o[15] = dashMain; for (int i = 0; i < 6; i++) o[16 + i] = slots[i];
     mP32(o, 22, monRaw); uint8_t kn = klIdN > 10 ? 10 : klIdN; o[26] = kn; memset(o + 27, 0, 10); memcpy(o + 27, klId, kn); m = 37;
     mfbStr(o, m, FW_VERSION, 12); carName(b, sizeof b); mfbStr(o, m, b, 27); mfbStr(o, m, vinBuf, 17); mfbStr(o, m, ecuName, 23); mfbStr(o, m, calId, 19);
@@ -2962,7 +2787,7 @@ static void tapPeaks(int x, int y, bool first) {
 }
 
 // =====================================================================================
-//  Pages, part 2: codes, monitors, freeze frame, ECU info, setup, more settings, Bluetooth, vehicle, splash, alerts, park
+//  Pages, part 2: codes, monitors, freeze frame, ECU info, setup, more settings, CAN / K-line, vehicle, splash, alerts, park
 // =====================================================================================
 struct DtcD { const char* c; const char* d; };
 static const DtcD DTCD[] = {
@@ -3253,7 +3078,7 @@ static void drawListen() {
   snprintf(b, sizeof b, "%u", (unsigned)lsRate);
   txtVU(F_NL, b, F_LS, "/s", 18, 100, T.text, T.dim, AL_L);
   lab(S_LSTIM, LB_TILE, 303, thai ? 75 : 73, T.dim, AL_R);
-  txt(F_UM, (ftState == 1 || ftState == 2) ? "ATAT2  ATST19" : "ATAT1  ATST32", 303, 98, T.text, AL_R);
+  txt(F_UM, protoNum == 8 ? "250 kbit/s" : "500 kbit/s", 303, 98, T.text, AL_R);
   tile(9, 112, 302, 96);
   uint32_t el = uiNow - lsStart; uint32_t tot = lsTotal; bool have = tot > 0;
   if (mode == 0) {
@@ -3355,7 +3180,7 @@ static void drawSetup() {
   topBar(rpmUi);
   themeCard(0); themeCard(1);
   for (int i = 0; i < SU_N; i++) setupRow(i);
-  chipId(linkMode == 1 ? S_KLINE : S_BTNAME, 9, 177, 71, 20, false); chipId(S_VEHICLE, 86, 177, 71, 20, false); chipId(S_MORE, 163, 177, 71, 20, false); chipId(S_UPDTITLE, 240, 177, 71, 20, false);
+  chipId(linkMode == 1 ? S_KLINE : S_BUSNAME, 9, 177, 71, 20, false); chipId(S_VEHICLE, 86, 177, 71, 20, false); chipId(S_MORE, 163, 177, 71, 20, false); chipId(S_UPDTITLE, 240, 177, 71, 20, false);
   tabBar(5);
 }
 static bool vmapPut(const char* key, int m) {          // true when something changed
@@ -3392,7 +3217,7 @@ static void tapSetup(int x, int y, bool first) {
   if (first) {
     if (tabTap(x, y, PG_SETUP)) return;
     for (int i = 0; i < NTHEME; i++) if (hit(x, y, 9 + i * 154, 32, 148, 28)) { if (theme != i) { applyTheme(i); savePrefs(); } return; }
-    if (hit(x, y, 9, 177, 71, 20)) { nav(PG_BT); return; }
+    if (hit(x, y, 9, 177, 71, 20)) { nav(PG_BUS); return; }
     if (hit(x, y, 86, 177, 71, 20)) { nav(PG_VEH); return; }
     if (hit(x, y, 163, 177, 71, 20)) { nav(PG_SETUP2); return; }
     if (hit(x, y, 240, 177, 71, 20)) { nav(PG_UPD); return; }
@@ -3431,8 +3256,8 @@ static void setup2Row(int i) {
     case 3: rowLabel(y, h, S_TANK, S_TANKD, true); snprintf(b, sizeof b, "%d", tankL); stepBtns(y, h, b, "L"); break;
     case 4: rowLabel(y, h, S_FUELCAL, S_FUELCALD, true); snprintf(b, sizeof b, "%d", fuelCal); stepBtns(y, h, b, "%"); break;
     case 5:
-      if (linkMode == 1) { rowLabel(y, h, S_PROTO, S_COUNT, false); txt(F_UM, "HONDA K-LINE", 237, y + (h >> 1) + 5, T.dim, AL_C); break; }     // no ELM327 protocol to pick on the K-line
-      rowLabel(y, h, S_PROTO, S_PROTOD, true);
+      if (linkMode == 1) { rowLabel(y, h, S_PROTO, S_COUNT, false); txt(F_UM, "HONDA K-LINE", 237, y + (h >> 1) + 5, T.dim, AL_C); break; }     // no OBD-II bus to pick in the Honda K-line mode
+      rowLabel(y, h, S_PROTO, S_BUSPROTOD, true);
       chipS("-", 164, y + 4, 30, h - 9, false); chipS("+", 281, y + 4, 30, h - 9, false);
       if (userProto == 0) lab(S_AUTO, LB_BTNM, 237, y + (h >> 1) + (thai ? 6 : 5), T.text, AL_C); else txt(F_UM, protoName(userProto), 237, y + (h >> 1) + 5, T.text, AL_C);
       break;
@@ -3440,7 +3265,6 @@ static void setup2Row(int i) {
 }
 static void drawSetup2() {
   subHeader(S_SETUP2, S_COUNT, false);
-  chipS("BLE", 247, 4, 64, 20, appBleOn);                              // the phone link over Bluetooth LE (Jet Honda APP) on / off
   for (int i = 0; i < 6; i++) setup2Row(i);
   const S2Chip* cs = linkMode == 1 ? S2C_K : S2C_C; int ncs = linkMode == 1 ? 4 : 5;
   for (int i = 0; i < ncs; i++) chipId(cs[i].id, cs[i].x, cs[i].y, cs[i].w, S2_CH, (cs[i].id == S_COLORFUL && colorful) || (cs[i].id == S_DEMO && demoMode));
@@ -3452,14 +3276,13 @@ static void demoSet(bool on) {                                       // SETUP 2:
   mil = false; dtcCount = 0; codeCount = 0; codeState = 0; frzState = 0; monValid = false; demoCleared = false; clearArmed = false; ecuInfoVer = ecuInfoVer + 1; codeVer = codeVer + 1; frzVer = frzVer + 1;
   tripReset(); peaksClear(pkD); logClear(); gCnt[0] = gCnt[1] = 0; gAcc15 = 0; gPush[0] = gPush[0] + 1; gPush[1] = gPush[1] + 1;
   if (on) linkState = 0;
-  else { linkState = (linkMode == 1 || selAddr[0]) ? 1 : 3; scanStop = true; reconnectReq = true; }      // back to the real car: the link is made again
+  else { linkState = 1; reconnectReq = true; }                          // back to the real car: the link is made again
   autoSlots(); updateWants(); redraw = true;
 }
 static void startTestAlert();
 static void tapSetup2(int x, int y, bool first) {
   if (first) {
     if (hitBack(x, y)) { savePrefs(); nav(PG_SETUP); return; }
-    if (hit(x, y, 247, 4, 64, 20)) { appBleOn = !appBleOn; saveSoon(); return; }
     const S2Chip* cs = linkMode == 1 ? S2C_K : S2C_C; int ncs = linkMode == 1 ? 4 : 5;
     for (int i = 0; i < ncs; i++) if (hit(x, y, cs[i].x, cs[i].y, cs[i].w, S2_CH)) {
       if (cs[i].id == S_DEMO) demoSet(!demoMode);
@@ -3479,7 +3302,7 @@ static void tapSetup2(int x, int y, bool first) {
     else if (i == 2 && (minus || plus)) { stepVal(bright, 10, 100, plus ? 1 : -1, 10); applyBright(); saveSoon(); }
     else if (i == 3 && (minus || plus)) { stepVal(tankL, 3, 200, plus ? 1 : -1, 1); saveSoon(); }
     else if (i == 4 && (minus || plus)) { stepVal(fuelCal, 70, 130, plus ? 1 : -1, 1); saveSoon(); }
-    else if (i == 5 && first && (minus || plus) && linkMode != 1) { userProto = (userProto + (plus ? 1 : 9)) % 10; uprotoAt = millis(); saveSoon(); }
+    else if (i == 5 && first && (minus || plus) && linkMode != 1) { static const uint8_t PL[8] = {0, 3, 4, 5, 6, 7, 8, 9}; int k = 0; for (int q = 0; q < 8; q++) if (PL[q] == userProto) k = q; userProto = PL[(k + (plus ? 1 : 7)) % 8]; uprotoAt = millis(); saveSoon(); }   // automatic, ISO 9141, KWP slow / fast, CAN 11 / 29 bit at 500 / 250 kbit/s
   }
 }
 
@@ -3575,59 +3398,23 @@ static void tapCrpCalib(int x, int y, bool first) {
   }
 }
 
-// ---------- Bluetooth ----------
-static BtDev btView[MAXBT]; static int nBtView = 0, btOff = 0;
-static void btBuildView() {
-  portENTER_CRITICAL(&btMux); nBtView = btCount; memcpy(btView, btList, sizeof(BtDev) * nBtView); portEXIT_CRITICAL(&btMux);
-  bool byRssi = scanState != 1;                 // keep the rows still while the scan is running
-  for (int i = 1; i < nBtView; i++) {
-    BtDev t = btView[i]; int j = i - 1;
-    while (j >= 0 && btBetter(t, btView[j], byRssi)) { btView[j + 1] = btView[j]; j--; }
-    btView[j + 1] = t;
-  }
-  if (btOff > max(0, nBtView - 4)) btOff = max(0, nBtView - 4);
-}
-static void btStartScan() { if (scanState != 1) { scanState = 1; btVer = btVer + 1; scanReq = true; btOff = 0; } }
-static void btSelRow() {
-  halo(9, 32, 196, 26, 9, T.acc, 2);
-  rr(9, 32, 196, 26, 9, T.panel2, T.acc);
-  if (selAddr[0]) {
-    char t[32]; fitText(t, sizeof t, selName[0] ? selName : selAddr, F_UM, 108); txt(F_UM, t, 19, 49, T.text);
-    StrId s = linkState == 2 ? S_CONNECTED : S_CONNECTING; uint16_t c = linkState == 2 ? T.good : T.warn;
-    lab(s, LB_TILE, 198, tby(48), c, AL_R);
-  } else lab(S_NOSEL, LB_BTNM, 107, 49, T.dim, AL_C);
-  chipId(S_KLHONDA, 211, 32, 100, 26, false);                      // switch to the Honda K-line board
-}
-static void btRow(int r) {
-  int y = 76 + r * 28, i = btOff + r;
-  if (i >= nBtView) return;
-  const BtDev& d = btView[i]; bool sel = d.ble == selBle && !strcmp(d.addr, selAddr);
-  if (sel) rr(9, y, 302, 26, 8, T.panel2, T.acc); else rrG(9, y, 302, 26, 8, TA.panel2, TA.panel, T.line);
-  int x = 19;
-  if (d.obd) { rr(16, y + 6, 30, 14, 5, T.acc); txt(F_LS, "OBD", 31, y + 16, T.onacc, AL_C); x = 54; }
-  const char* nm = d.name[0] ? d.name : d.addr; char t[32]; fitText(t, sizeof t, nm, F_UM, (d.ble ? 176 : 196) - x);
-  txt(F_UM, t, x, y + 18, d.name[0] ? (sel ? T.text : T.accL) : T.dim);
-  if (d.ble) { rr(194, y + 6, 28, 14, 5, T.panel, T.accL); txt(F_LS, "BLE", 208, y + 16, T.accL, AL_C); }
-  if (sel) { ln(228, y + 13, 232, y + 17, T.good); ln(229, y + 13, 233, y + 17, T.good); ln(233, y + 17, 241, y + 7, T.good); ln(234, y + 17, 242, y + 7, T.good); }
-  int lv = !d.rssi ? 0 : d.rssi >= -55 ? 4 : d.rssi >= -67 ? 3 : d.rssi >= -78 ? 2 : 1;
-  for (int k = 0; k < 4; k++) { int h = 4 + k * 3; rr(268 + k * 8, y + 22 - h, 5, h, 1, k < lv ? T.accL : T.dark); }
-}
-static void linkModeSet(uint8_t m) {                                 // Bluetooth ELM327 <-> Honda K-line board
+// ---------- bus page (v1.3.0) ----------
+static void linkModeSet(uint8_t m) {                                 // OBD-II over the CAN / K-line modules <-> Honda K-line table protocol (the K-line modules sit on the CN1 pins: the CAN pin choice goes back to its own pads)
   if (m == linkMode) return;
+  if (m == 1) canPinSel = 0;
   linkMode = m; if (dashMain >= dashN()) dashMain = 0;
   carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
-  if (vehModel < 0) {                                              // no model picked: a K-line link is a Honda bike, Bluetooth is whatever the VIN says
+  if (vehModel < 0) {                                              // no model picked: a K-line link is a Honda bike, OBD-II is whatever the VIN says
     autoModel = -1;
     if (m == 1) { autoBike = true; if (tankL == 44) tankL = 6; if (shiftRpm == 6500) shiftRpm = 8500; }
     else { autoBike = false; if (tankL < 20) tankL = 44; if (shiftRpm > 8000) shiftRpm = 6500; }
   }
   autoSlots(); logClear();
-  linkState = (m == 1 || selAddr[0]) ? 1 : 3;
-  scanStop = true; reconnectReq = true;
+  linkState = 1; reconnectReq = true;
   savePrefs(); updateWants(); redraw = true;
 }
 static void drawKline() {
-  subHeader(S_KLINE, S_KLBT, true);
+  subHeader(S_KLINE, S_OBD2, true);
   char b[48]; bool up = klSt == 2;
   halo(9, 32, 302, 26, 9, T.acc, 2);
   rr(9, 32, 302, 26, 9, T.panel2, T.acc);
@@ -3664,40 +3451,44 @@ static void tapKline(int x, int y, bool first) {
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
   if (hit(x, y, 247, 4, 64, 20)) linkModeSet(0);
 }
-static void drawBt() {
+static void drawBus() {                                              // OBD-II over the CAN / K-line modules: what the gauge found and how fast the car answers
   if (linkMode == 1) { drawKline(); return; }
-  subHeader(S_BTDEV, S_SCAN, true);
-  btSelRow();
-  int n = nBtView, st = scanState;
-  lab(S_NEARBY, LB_TILE, 11, tby(70), T.dim);
-  if (st == 1) lab(S_SCANNING, LB_TILE, 309, tby(70), T.warn, AL_R);
-  else if (n > 0) { char c[8]; snprintf(c, sizeof c, "%d", n); int w = labW(S_FOUND, LB_TILE), cw = textW(F_LS, c); txt(F_LS, c, 309 - w - 4 - cw, tby(70), T.accL); lab(S_FOUND, LB_TILE, 309, tby(70), T.dim, AL_R); }
-  for (int r = 0; r < 4; r++) btRow(r);
-  if (n == 0) { StrId m = st == 1 ? S_SCANNING : st == 2 ? S_NOTFOUND : st == 3 ? S_SCANFAIL : S_PRESSSCAN; lab(m, LB_BTNM, 160, 134, st == 3 ? T.hot : T.dim, AL_C); }
-  chipArrow(9, 210, 50, 22, -1, btOff > 0); chipArrow(65, 210, 50, 22, 1, btOff + 4 < n);
-  lab(S_TAPPICK, LB_TILE, 215, tby(225), T.dim, AL_C, 190);
+  subHeader(S_BUSTITLE, S_COUNT, false);
+  char b[40]; bool up = linkState == 2 && !demoMode;
+  halo(9, 32, 196, 26, 9, T.acc, 2);
+  rr(9, 32, 196, 26, 9, T.panel2, T.acc);
+  txt(F_UM, up ? protoName(protoNum) : "OBD-II", 19, 49, T.text);
+  lab(demoMode ? S_DEMO : up ? S_CONNECTED : S_CONNECTING, LB_TILE, 198, tby(48), demoMode ? T.warn : up ? T.good : T.warn, AL_R);
+  chipId(S_KLHONDA, 211, 32, 100, 26, false);                        // switch to the Honda K-line table protocol (motorcycles)
+  tile(9, 64, 302, 64);
+  lab(S_KLECU, LB_TILE, 18, tby(78), T.dim);
+  if (up && wEcuId) { snprintf(b, sizeof b, "%lX", (unsigned long)wEcuId); txt(F_UM, b, 303, 79, T.text, AL_R); } else txt(F_UM, "--", 303, 79, T.dim, AL_R);
+  lab(S_BUSRATE, LB_TILE, 18, tby(98), T.dim);
+  uint16_t ms = obdRpmMs;
+  if (up && ms) { snprintf(b, sizeof b, "%u / s", (unsigned)(1000 / ms)); txt(F_UM, b, 303, 99, T.text, AL_R); } else txt(F_UM, "--", 303, 99, T.dim, AL_R);
+  lab(S_BUSLAT, LB_TILE, 18, tby(118), T.dim);
+  uint16_t rt = wRtt;
+  if (up && rt) { snprintf(b, sizeof b, "%u.%u ms", (unsigned)(rt / 10), (unsigned)(rt % 10)); txt(F_UM, b, 303, 119, T.text, AL_R); } else txt(F_UM, "--", 303, 119, T.dim, AL_R);
+  tile(9, 132, 302, 74);
+  lab(S_BUSPINS, LB_TILE, 18, tby(149), T.dim);
+  chipS(canPinSel ? "CN1 27/22" : "GPIO 17/16", 205, 138, 98, 22, canPinSel != 0);              // where the CAN module is plugged: its own pads (default) or the CN1 plug
+  snprintf(b, sizeof b, "CAN     TX %d   RX %d", canTxPin(), canRxPin()); txt(F_UM, b, 18, 178, T.text);
+  snprintf(b, sizeof b, "K-LINE  TX %d   RX %d", KL_TX, KL_RX); txt(F_UM, b, 18, 196, canPinSel ? T.dim : T.text);
+  StrId st = S_KLOKMSG; uint16_t col = T.good;
+  if (demoMode) { st = S_DEMO; col = T.warn; } else if (!up) { st = uiNow > 12000 ? S_BUSNONE : S_KLWAIT; col = uiNow > 12000 ? T.warn : T.dim; }
+  tile(9, 210, 302, 26, 8);
+  lab(st, LB_ROW, 160, thai ? 227 : 226, col, AL_C, 290);
 }
-static void btPick(int i) {                  // the user tapped a device: remember it, switch to OBD mode and connect
-  BtDev d = btView[i];
-  portENTER_CRITICAL(&btMux);
-  bool same = !strcmp(d.addr, selAddr);                         // tapping the adapter that is already chosen keeps what we learned about its PIN
-  memcpy(selAddr, d.addr, sizeof selAddr); strcpy(selName, d.name[0] ? d.name : d.addr);
-  selBle = d.ble; selAType = d.atype; bleTry = 0; selGen = selGen + 1;
-  if (!same) { pinIdx = 0; pinOk = false; }
-  portEXIT_CRITICAL(&btMux);
-  carBuf[0] = 0; vinBuf[0] = 0; linkState = 1; memset(psup, 0, sizeof psup); engineRan = false;
-  scanStop = true; reconnectReq = true;
-  savePrefs(); updateWants();
-}
-static void tapBt(int x, int y, bool first) {
+static void tapBus(int x, int y, bool first) {
   if (linkMode == 1) { tapKline(x, y, first); return; }
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
   if (hit(x, y, 211, 32, 100, 26)) { linkModeSet(1); return; }
-  if (hit(x, y, 247, 4, 64, 20)) { btStartScan(); return; }
-  if (hit(x, y, 9, 210, 50, 22)) { if (btOff > 0) btOff = max(0, btOff - 4); return; }
-  if (hit(x, y, 65, 210, 50, 22)) { if (btOff + 4 < nBtView) btOff += 4; return; }
-  for (int r = 0; r < 4; r++) if (hit(x, y, 9, 76 + r * 28, 302, 26) && btOff + r < nBtView) { btPick(btOff + r); return; }
+  if (hit(x, y, 205, 138, 98, 22)) {                                  // the other pins: the bus is brought up again on them
+    canPinSel = canPinSel ? 0 : 1;
+    carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false;
+    linkState = 1; reconnectReq = true; savePrefs(); updateWants();
+  }
 }
 
 // ---------- vehicle ----------
@@ -4002,7 +3793,7 @@ static void drawPark() {
 // =====================================================================================
 //  Update: Wi-Fi + GitHub release check + firmware install
 //
-//  The flash is 4 MB, too small for the Bluetooth stack AND Wi-Fi/TLS in one image, so the project is two images:
+//  The flash is 4 MB: the gauge (fonts, bitmaps, the clip) and the Wi-Fi/TLS stack do not fit in one image, so the project is two images:
 //    ota_0  the gauge (this file built normally)  - PG_UPD is only an info page whose button restarts into the updater
 //    ota_1  the updater (-DUPD_BUILD)             - Wi-Fi list, password keyboard, release check, download -> ota_0
 //  The updater writes the new gauge into ota_0 and only then switches the boot partition, so an interrupted update
@@ -4499,7 +4290,6 @@ static void nav(Page p) {
     case PG_FREEZE: freezeRead(); break;
     case PG_ECU: ecuRead(); break;
     case PG_VEH: vehStep = 0; break;
-    case PG_BT: btOff = 0; if (linkMode == 0 && !selAddr[0] && scanState != 1 && !demoMode) btStartScan(); break;
     case PG_PARK: parkAt = millis(); break;
     case PG_UPD: updErr = UE_NONE; break;
     case PG_CRP: crpMn = 1e9f; crpMx = -1e9f; break;
@@ -4529,7 +4319,7 @@ static void drawScene() {
     case PG_ECU: drawEcu(); break;
     case PG_SETUP: drawSetup(); break;
     case PG_SETUP2: drawSetup2(); break;
-    case PG_BT: drawBt(); break;
+    case PG_BUS: drawBus(); break;
     case PG_VEH: drawVeh(); break;
     case PG_PARK: drawPark(); break;
     case PG_UPD: drawUpd(); break;
@@ -4543,7 +4333,7 @@ static void drawScene() {
 // The car answers about every 70 ms (CAN) and a frame reaches the glass some 50 ms after it was composed. rpmFollow() continues the last trend over
 // that gap, so the ring, the number and the shift strip are where the engine is now. Steady revs (idle, cruising) stay below the dead band, and then the
 // number is exactly what the ECU said.
-static const int RS_COMP = 60, RS_MAXH = 240, RS_CAP = 350;     // ms the picture is late by, longest look-ahead (ms), largest lead (rpm)
+static const int RS_COMP = 40, RS_MAXH = 180, RS_CAP = 350;     // ms the picture is late by, longest look-ahead (ms), largest lead (rpm); wired buses answer every 15-40 ms, so less than with an adapter
 static bool rsOn = false; static float rsV1 = 0, rsSlope = 0, rsPrevS = 0; static uint32_t rsT1 = 0;     // last reply, its time, the trend (rpm per ms), and the step before
 static float rpmFollow() {                                      // once per frame, from the frame's snapshot
   bool ok; float v = getVal(0x0C, ok);
@@ -4567,7 +4357,6 @@ static void renderFrame() {
 #ifndef UPD_BUILD
   rpmUi = rpmFollow();
   if (scr == PG_ALL) { int oN = allN, oP = allPg; allBuild(); if (allN != oN || allPg != oP) updateWants(); }
-  if (scr == PG_BT) btBuildView();
 #endif
   for (int b = 0; b < NBAND; b++) {
     bandY0 = b * BAND_H; bandY1 = bandY0 + BAND_H;
@@ -4610,7 +4399,7 @@ static void handleTouch(int x, int y, bool first) {
     case PG_STATUS: case PG_FREEZE: case PG_ECU: tapStatus(x, y, first); return;
     case PG_SETUP: tapSetup(x, y, first); return;
     case PG_SETUP2: tapSetup2(x, y, first); return;
-    case PG_BT: tapBt(x, y, first); return;
+    case PG_BUS: tapBus(x, y, first); return;
     case PG_VEH: tapVeh(x, y, first); return;
     case PG_PARK: if (first) nav(PG_DASH); return;
     case PG_UPD: tapUpd(x, y, first); return;
@@ -4643,7 +4432,7 @@ static void initPanel() {
 }
 
 #ifdef UPD_BUILD
-// ---------- updater image: no Bluetooth and no OBD task, only the update pages ----------
+// ---------- updater image: no OBD task and no CAN / K-line code running, only the update pages ----------
 void setup() {
   Serial.begin(115200);
   pinMode(4, OUTPUT); pinMode(16, OUTPUT); pinMode(17, OUTPUT);
@@ -4680,16 +4469,16 @@ void setup() {
   Serial.setRxBufferSize(1024);                                                // the Jet Honda APP link (MFB-LINK) arrives here
   Serial.begin(115200);
   mfbMx = xSemaphoreCreateMutex();
-  pinMode(4, OUTPUT); pinMode(16, OUTPUT); pinMode(17, OUTPUT);              // CYD RGB LED off (active low)
-  digitalWrite(4, HIGH); digitalWrite(16, HIGH); digitalWrite(17, HIGH);
+  pinMode(4, OUTPUT); digitalWrite(4, HIGH);                                  // CYD RGB LED off (active low); GPIO16 / 17 belong to the CAN module (idle below, after the pin choice is loaded)
   loadPrefs(); updNoteVersion();
+  canPinsIdle();                                                              // CAN TX rests high (recessive), RX is an input: the transceiver is never held dominant
   initPanel();
-  linkState = demoMode ? 0 : ((linkMode == 1 || selAddr[0]) ? 1 : 3);
+  linkState = demoMode ? 0 : 1;
   if (demoMode && !slotsCustom) autoSlots();
   tripReset(); peaksClear(pkD); logClear();
   icBegin();
   scr = PG_SPLASH; splashAt = millis(); redraw = true; updateWants();
-  xTaskCreatePinnedToCore(obdTask, "obd", 16384, nullptr, 1, nullptr, 0);   // BLE service discovery runs on this stack too
+  xTaskCreatePinnedToCore(obdTask, "obd", 16384, nullptr, 1, nullptr, 0);   // the OBD / app-link task: generous stack (the Honda table / app sync code keeps a few buffers on it)
   xTaskCreatePinnedToCore(mfbTask, "mfb", 6144, nullptr, 1, nullptr, 1);     // the Jet Honda APP link while the car mode is on (the K-line mode serves it inside obdTask)
 }
 
@@ -4697,9 +4486,8 @@ void loop() {
   uint32_t now = millis();
   pollTouch(now);
 
-  btBrowsing = (scr == PG_BT && linkMode == 0);
   if (vinNew) { vinNew = false; vinApply(); }
-  if (pinDirty || protoDirty) { pinDirty = false; protoDirty = false; savePrefs(); }
+  if (protoDirty) { protoDirty = false; savePrefs(); }
   if (prefsDirty && now - prefsAt > 1500) { prefsDirty = false; savePrefs(); }
   if (pkDirty && now - pkSaved > 60000u) { pkDirty = false; pkSaved = now; savePrefs(); }
   if (uprotoAt && now - uprotoAt > 1500) { uprotoAt = 0; if (!demoMode) reconnectReq = true; }
@@ -4715,7 +4503,8 @@ void loop() {
     if (scr == PG_SPLASH && now - splashAt > splashMs()) { if (firstRun) savePrefs(); nav(PG_DASH); }
   }
   if (now - tGraph >= 1000) { tGraph = now; graphSample(); }
-  if (!screenOff && (redraw || now - tUI >= (icOn && scr == PG_SPLASH ? 80u : 33u))) { tUI = now; redraw = false; renderFrame(); }
+  static uint32_t seenSeq = 0; bool fresh = dataSeq != seenSeq && now - tUI >= 12 && scr != PG_SPLASH;      // new RPM / speed: the next frame goes out within 12 ms, whatever the 33 ms beat says
+  if (!screenOff && (redraw || fresh || now - tUI >= (icOn && scr == PG_SPLASH ? 80u : 33u))) { tUI = now; seenSeq = dataSeq; redraw = false; renderFrame(); }
   delay(1);
 }
 #endif
