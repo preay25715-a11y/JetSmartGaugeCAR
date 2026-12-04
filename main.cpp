@@ -4,6 +4,8 @@
 //         no Bluetooth, no adapter. Faster reading (hardware ID filter, direct ECU requests, up to 6 PIDs per request) and a screen that draws the moment RPM / speed arrive.
 // v1.3.1: the start-up logo is the still logo again (as before the app clip of v1.2.1; no intro_clip.h, about 0.9 MB of flash less).
 // v1.3.2: faster USB link to the Jet Honda APP: MFB-LINK command BAUD 0x28 (the app asks for 460800 after connecting at 115200; the port goes back to 115200 after 2 s without a frame), app-link task polls every 1 ms.
+// v1.3.3: cars / bikes that list only a few PIDs: vehicle speed is asked only when the car lists it (it starved every other value on CAN and slowed the K-line about 4x),
+//         PIDs the car lists but never answers are tried again ever more rarely (one retry per 12 rounds at most), a missing PID in a combined CAN request no longer shrinks the request.
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -30,7 +32,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.3.2"
+#define FW_VERSION "v1.3.3"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -569,11 +571,11 @@ static bool cntOk = true;                                   // the adapter takes
 static bool multiOk = false;                                // several PIDs in one request (CAN only); switched off by itself when the car does not answer them
 static uint8_t multiBad = 0, multiShort = 0;
 static bool kMulti = false;                                 // K-line: RPM + speed in ONE request (J1979 only promises this on CAN, so it is tried and dropped by itself when the car does not answer both)
-static uint8_t pfail[256]; static uint32_t pskip[256];      // a PID that keeps answering nothing is skipped for a while, so it cannot slow the others down
+static uint8_t pfail[256], pback[256]; static uint32_t pskip[256];      // a PID that keeps answering nothing is skipped for a while, so it cannot slow the others down (pback: how many times a PID that never answered was tried and missed - the pause doubles)
 static uint32_t iterNow = 0;                                // poll round counter
 static bool vinPending = false;                             // the VIN is read a few rounds after the link came up, so the first values show at once
 static volatile uint16_t obdRpmMs = 0;                      // measured time between two RPM updates (shown on the ECU page)
-static void resetPollState() { memset(pfail, 0, sizeof pfail); memset(pskip, 0, sizeof pskip); multiBad = 0; multiShort = 0; }
+static void resetPollState() { memset(pfail, 0, sizeof pfail); memset(pback, 0, sizeof pback); memset(pskip, 0, sizeof pskip); multiBad = 0; multiShort = 0; }
 static uint8_t multiMax = 6;                                 // PIDs per combined CAN request (J1979 allows 6; some ECUs take fewer)
 static void multiOff() { multiOk = false; kMulti = false; multiMax = 6; resetPollState(); }
 static void multiShrink() { if (multiMax > 4) multiMax = 4; else if (multiMax > 2) multiMax = 2; else { multiOff(); return; } multiBad = 0; multiShort = 0; }       // the car does not take combined requests: one PID per request from now on
@@ -787,7 +789,13 @@ static uint8_t pidLen(uint8_t id) {                                  // data byt
   }
   return 0;
 }
-static void notePidFail(uint8_t pid) { if (++pfail[pid] >= 3) { pfail[pid] = 3; pskip[pid] = iterNow + 30; } }   // 3 misses in a row: leave it alone for 30 rounds
+static void notePidFail(uint8_t pid) {
+  bool known = page[pid] != 0;                                      // it has answered before
+  if (pfail[pid] < 3) pfail[pid]++;
+  if (known) { if (pfail[pid] >= 3) pskip[pid] = iterNow + (pid == 0x0D && protoNum < 6 ? 12 : 30); }          // 3 misses in a row: leave it alone for 30 rounds (speed on the K-line: 12, it is the PID people watch)
+  else { pskip[pid] = iterNow + (30u << pback[pid]); if (pback[pid] < 3) pback[pid]++; }                       // the car lists it but never answered (a sloppy support list): the first miss counts, and the pause doubles every time (30, 60, 120, 240 rounds)
+}
+static bool spdAsk() { return psup[0x0D] && (int32_t)(iterNow - pskip[0x0D]) >= 0; }     // vehicle speed is asked only when the car lists it (a bike / scooter ECU often does not): asking for a PID that is never answered costs a time-out every round on the K-line and starves the other PIDs on CAN
 static void noteRpm() {
   static uint32_t last = 0; uint32_t t = millis();
   if (last && t - last < 3000) obdRpmMs = obdRpmMs ? (uint16_t)((obdRpmMs * 3 + (t - last)) / 4) : (uint16_t)(t - last);
@@ -839,15 +847,21 @@ static int pollGroup(const uint8_t* ids, int cnt, int& fails) {      // returns 
   fails = 0; multiBad = 0;
   if (got[0]) noteRpm();
   bool all = true;
-  for (int q = 0; q < cnt; q++) { if (got[q]) { pfail[ids[q]] = 0; pskip[ids[q]] = 0; } else { all = false; notePidFail(ids[q]); } }
-  if (all) multiShort = 0; else if (++multiShort >= 6) { if (protoNum >= 6 && ok >= 2) { multiMax = (uint8_t)ok; multiShort = 0; } else multiOff(); }   // the car only answers part of a combined request: so many PIDs from now on, then one at a time
+  int lim = 0;                                                       // misses that look like the car's limit per request, not like a PID it does not have
+  for (int q = 0; q < cnt; q++) {
+    if (got[q]) { pfail[ids[q]] = 0; pskip[ids[q]] = 0; pback[ids[q]] = 0; continue; }
+    all = false;
+    if (protoNum >= 6 && ids[q] != 0x0C && !page[ids[q]]) { int f2 = 0; if (pollPid(ids[q], f2)) lim++; }   // never answered: asked alone - it answers alone, so the request was too long; it does not, so the car simply does not have it (pollPid puts it on the skip list)
+    else { notePidFail(ids[q]); lim++; }
+  }
+  if (all) multiShort = 0; else if (lim && ++multiShort >= 6) { if (protoNum >= 6 && ok >= 2) { multiMax = (uint8_t)ok; multiShort = 0; } else multiOff(); }   // the car only answers part of a combined request: so many PIDs from now on, then one at a time
   return ok;
 }
 static bool pollPid(uint8_t pid, int& fails) {
   uint8_t b[9]; int n = 0;
   if (pid == 0x0C || pid == 0x0D) ftAsk++;
   if (queryPid(pid, b, n, pollTmo())) {
-    storePid(pid, b, n, millis()); fails = 0; pfail[pid] = 0; pskip[pid] = 0;
+    storePid(pid, b, n, millis()); fails = 0; pfail[pid] = 0; pskip[pid] = 0; pback[pid] = 0;
     if (pid == 0x0C) noteRpm();
     if (pid == 0x01 && n >= 4) {
       mil = (b[0] & 0x80) != 0; dtcCount = b[0] & 0x7F;
@@ -1174,10 +1188,14 @@ static uint16_t pidEvery(uint8_t pid, int tier) {          // shortest time betw
   return e;
 }
 static bool pidDue(uint8_t pid, int tier) { uint32_t p = page[pid]; if (!p) return true; uint16_t e = pidEvery(pid, tier); return !e || (uint32_t)(millis() - p) >= e; }
+static uint32_t liarAt = 0;                                          // round of the last retry of a PID the car lists but never answered: at most one such retry per 12 rounds, so they never come in a burst
 static int nextWanted(int& rr, int tier) {
   for (int i = 0; i < 255; i++) {
     rr = (rr % 255) + 1;
-    if (psup[rr] && want[rr] == tier && rr != 0x0C && rr != 0x0D && rr != 0x01 && rr != crpFastPid && rr != thrFast && (int32_t)(iterNow - pskip[rr]) >= 0 && pidDue((uint8_t)rr, tier)) return rr;
+    if (psup[rr] && want[rr] == tier && rr != 0x0C && rr != 0x0D && rr != 0x01 && rr != crpFastPid && rr != thrFast && (int32_t)(iterNow - pskip[rr]) >= 0 && pidDue((uint8_t)rr, tier)) {
+      if (pback[rr] && !page[rr]) { if ((int32_t)(iterNow - liarAt) < 12) continue; liarAt = iterNow; }
+      return rr;
+    }
   }
   return -1;
 }
@@ -1218,7 +1236,7 @@ void obdTask(void*) {
       if (multiOk && protoNum >= 6) {
         // CAN: RPM, speed and up to 4 more PIDs travel in ONE request (the last place rotates the background PIDs: alerts, trip, graphs)
         uint8_t ids[6]; int cnt = 0, single = -1;
-        ids[cnt++] = 0x0C; ids[cnt++] = 0x0D;
+        ids[cnt++] = 0x0C; if (spdAsk()) ids[cnt++] = 0x0D;
         if (crpFastPid && pidLen(crpFastPid)) ids[cnt++] = crpFastPid;                      // the rail pressure on screen: in every request
         if (thrFast) ids[cnt++] = thrFast;                                                  // so is the pedal / throttle (at most 2 pinned in all: 2 places stay for the rotation)
         int nOther = (int)multiMax - cnt; if (nOther < 0) nOther = 0;
@@ -1231,22 +1249,26 @@ void obdTask(void*) {
           if (dup) continue;
           if (pidLen((uint8_t)p)) ids[cnt++] = (uint8_t)p; else if (single < 0) single = p;
         }
+        if (nOther == 0 && single < 0) { int p = nextWanted(rrFg, 2); if (p < 0) p = nextWanted(rrBg, 1); if (p >= 0) single = p; }       // the car takes so few PIDs per request that nothing is left for the rotation: one more request, so no PID starves
         pollGroup(ids, cnt, fails);
         if (single >= 0 && multiOk) pollPid((uint8_t)single, fails);
       } else if (kMulti && protoNum >= 3 && protoNum <= 5) {
         // K-line, pair mode: RPM + speed in ONE request, then one ordinary PID, twice per round -> RPM every 2nd request
         static const uint8_t RS[2] = {0x0C, 0x0D};
         for (int h = 0; h < 2 && kMulti && fails < 8 && !abortWait(); h++) {
-          if (pollGroup(RS, 2, fails) < 2 && !abortWait()) pollPid(0x0D, fails);        // the car gave only one of them: speed is asked alone
+          if (!spdAsk()) pollPid(0x0C, fails);                                           // no speed on this car: RPM alone
+          else if (pollGroup(RS, 2, fails) < 2 && !abortWait()) pollPid(0x0D, fails);   // the car gave only one of them: speed is asked alone
           if (crpFastPid && h == 0) pollPid(crpFastPid, fails);                         // rail pressure on screen: once per round
           else pollOther(rrFg, rrBg, iter % 4 == 3 && h == (crpFastPid ? 1 : 0), fails);
         }
       } else {
         // one PID per request: RPM twice per round (the gauge people watch), speed once, then the others (K-line: 1, CAN fallback: 2)
-        pollPid(0x0C, fails); pollPid(0x0D, fails); pollPid(0x0C, fails);
-        int others = protoNum >= 6 || protoNum == 0 ? 2 : 1;
+        bool sa = spdAsk();
+        pollPid(0x0C, fails); if (sa) { pollPid(0x0D, fails); pollPid(0x0C, fails); }
+        int others = (protoNum >= 6 || protoNum == 0 || !sa) ? 2 : 1;                  // no speed to ask: its place goes to the other PIDs
         int bgk = (crpFastPid && others > 1) ? 1 : 0;
         for (int k = 0; k < others; k++) {
+          if (!sa && k == 1) pollPid(0x0C, fails);                                     // RPM twice per round, as with speed
           if (crpFastPid && ((others > 1 && k == 0) || (others == 1 && (iter & 1) == 0))) pollPid(crpFastPid, fails);   // rail pressure on screen: every round (CAN fallback) / every 2nd round (K-line)
           else pollOther(rrFg, rrBg, iter % 4 == 3 && k == bgk, fails);                // on-screen PIDs 3 rounds out of 4, background ones in between
         }
