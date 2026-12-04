@@ -1,10 +1,11 @@
-// Jet Smart Gauge v1.0.17 - app-side helpers for the MFB-LINK sync (USB serial 115200 baud, or Bluetooth LE: Nordic UART service 6e400001-b5a3-f393-e0a9-e50e24dcca9e,
+// Jet Smart Gauge v1.4.0 - app-side helpers for the MFB-LINK sync (Bluetooth LE since v1.4.0 - the phone link; the USB serial port 115200 baud answers the same frames too. Bluetooth LE: Nordic UART service 6e400001-b5a3-f393-e0a9-e50e24dcca9e,
 // write frames to ...0002 (write / write-without-response), answers arrive as notifications on ...0003, the gauge is advertised as "Jet Smart Gauge")
 // frame: 55 AA | type | lenL lenH | payload | xor(type, lenL, lenH, payload...)
 // reply: type|0x80, payload[0] = status (0 ok, 1 no ECU answer, 2 refused / bad request), then the data
 // Every decoder takes the reply payload WITHOUT the status byte (that is what parseFrames() gives you in .data).
 'use strict';
 const CMD = { SENSORS: 0x20, LIVE: 0x21, LOG_GET: 0x22, PIDS: 0x23, TRIP: 0x24, INFO: 0x25, CODES: 0x26, GRAPH: 0x27, BAUD: 0x28 };
+// (BAUD is for the USB port only: over Bluetooth the gauge answers status 2. INFO: flags bit 64 = a phone is connected over Bluetooth, settings bit 128 = Bluetooth is switched on.)
 // BAUD 0x28 (faster USB link): payload = speed as u32 little endian (230400 / 460800 / 921600, or 115200 to go back). The gauge always starts at 115200 and answers at the OLD speed;
 // after the answer (status 0) it changes its port, so change yours too. A gauge that has heard nothing for 2 s goes back to 115200 by itself. Older firmware answers status 2 (stay at 115200).
 const u16 = (p, i) => p[i] | (p[i + 1] << 8), s16 = (p, i) => (u16(p, i) << 16) >> 16;

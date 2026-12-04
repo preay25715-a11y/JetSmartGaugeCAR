@@ -9,6 +9,7 @@
 // v1.3.4: no lambda from the car: the AFR comes from the narrow band O2 voltage (PID 14, else 15) as an estimate, marked ~O2 on the screens.
 // v1.3.5: the petrol AFR log opens on a zoom view: a small map of the whole table and a lens of 5 x 5 cells with the average AFR written in big figures (follows the car, tap to pick); the chip next to REC switches to the whole map.
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
+// v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -24,18 +25,23 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #ifdef UPD_BUILD
-// Updater image: Wi-Fi + TLS. (The gauge image has no radio code at all since v1.3.0: OBD-II comes straight from the CAN / K-line modules.)
+// Updater image: Wi-Fi + TLS. (The gauge image has only the Bluetooth LE link to the Jet Honda APP since v1.4.0: OBD-II comes straight from the CAN / K-line modules.)
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include "mbedtls/version.h"
 #include "mbedtls/sha256.h"
 #include <map>
+#else
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 #endif
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.3.6"
+#define FW_VERSION "v1.4.0"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -48,6 +54,7 @@ static volatile bool demoMode = false;            // DEMO (SETUP 2): a simulated
 static bool warnOn = true, parkOn = true;
 
 static bool afrRec = true;                       // REC of the petrol AFR map (the rpm tables always log)
+static bool appBleOn = true;                     // the phone link over Bluetooth LE (Jet Honda APP, Nordic UART): off = no BLE advertising at all (APP page)
 static bool colorful = true;                     // each reading in its own colour, rainbow tacho (off = the old white / blue look)
 enum { D_TRIP = 300, D_AVGS, D_DRIVE, D_PKRPM, D_PKSPD, D_PKCOOL, D_MINB };       // K-line mode: derived readings on the data page (trip, this drive's peaks)
 static int shiftRpm = 6500, bright = 80, tankL = 44, fuelCal = 100;
@@ -1022,6 +1029,10 @@ static void klStore(const KlLive& o) {                               // the gaug
 enum { MFB_PING = 1, MFB_WAKE = 2, MFB_TXRX = 3, MFB_SENSE = 4, MFB_FLIST = 0x13, MFB_SENSORS = 0x20, MFB_LIVE = 0x21, MFB_LOGGET = 0x22, MFB_PIDS = 0x23, MFB_TRIP = 0x24, MFB_INFO = 0x25, MFB_CODES = 0x26, MFB_GRAPH = 0x27, MFB_BAUD = 0x28 };
 #define MFB_ID "JET SMART GAUGE " FW_VERSION
 static uint8_t mfbB[300]; static uint16_t mfbN = 0;
+static uint8_t mfbB2[300]; static uint16_t mfbN2 = 0;                  // the Bluetooth frame buffer (its own: the two links never mix their bytes)
+static volatile uint8_t mfbVia = 0;                                  // the link of the frame being answered: 0 = USB, 1 = Bluetooth LE
+static volatile bool appConn = false;                                // a phone is connected over Bluetooth LE
+static void appBleSend(const uint8_t* b, uint16_t n);
 static volatile uint32_t mfbAt = 0, mfbHold = 0, mfbSeenAt = 0, mfbFrames = 0; static volatile uint16_t mfbRn = 0; static volatile bool mfbSeen = false;
 static uint32_t mfbBaud = 115200;                                      // speed of the USB port right now: it always starts at 115200; the app may ask for a faster one (BAUD 0x28), a silent port goes back
 static void mfbSetBaud(uint32_t b) { if (b == mfbBaud) return; Serial.flush(); Serial.updateBaudRate(b); mfbBaud = b; }     // flush: the answer that is still on its way leaves at the old speed
@@ -1029,10 +1040,17 @@ static SemaphoreHandle_t mfbMx = nullptr;                              // one re
 static bool mfbActive() { return linkMode == 1 && mfbSeen && (uint32_t)(millis() - mfbAt) < mfbHold; }     // the app has the K wire (K-line mode: the gauge keeps off it)
 static bool mfbLinked() { return mfbSeen && (uint32_t)(millis() - mfbSeenAt) < 8000; }                     // the app talked to the gauge within the last 8 s
 static bool mfbBusy() { return mfbSeen && (uint32_t)(millis() - mfbSeenAt) < 1500; }                       // ... and it is asking right now: the sync icon turns
+static bool appLinked() { return mfbLinked() || appConn; }                                                 // the Jet Honda APP is there: on the USB port or connected over Bluetooth LE
 static void mfbReply(uint8_t type, uint8_t st, const uint8_t* d = nullptr, uint16_t n = 0) {
   uint8_t h[6]; uint16_t L = (uint16_t)(n + 1);
   h[0] = 0x55; h[1] = 0xAA; h[2] = (uint8_t)(type | 0x80); h[3] = (uint8_t)(L & 255); h[4] = (uint8_t)(L >> 8); h[5] = st;
   uint8_t x = h[2] ^ h[3] ^ h[4] ^ h[5]; for (uint16_t i = 0; i < n; i++) x ^= d[i];
+  if (mfbVia == 1) {                                                  // asked over Bluetooth LE: the whole frame goes back the same way (cut into notifications there)
+    static uint8_t ob[300];
+    if (n <= sizeof ob - 7) { memcpy(ob, h, 6); if (n) memcpy(ob + 6, d, n); ob[6 + n] = x; appBleSend(ob, (uint16_t)(7 + n)); return; }
+    uint8_t* fb = (uint8_t*)malloc(7 + (size_t)n); if (!fb) return;                      // a big answer (the AFR map): a buffer for this one frame
+    memcpy(fb, h, 6); memcpy(fb + 6, d, n); fb[6 + n] = x; appBleSend(fb, (uint16_t)(7 + n)); free(fb); return;
+  }
   Serial.write(h, 6); if (n) Serial.write(d, n); Serial.write(x);
 }
 static void mfbWatch(const uint8_t* r, int L) {                      // an ECU answer on its way to the app: table 0x11 feeds the gauge's screens, table 0x00 the ECU id (K-line mode only)
@@ -1064,7 +1082,7 @@ static void mfbHandle(uint8_t type, const uint8_t* p, uint16_t n) {
     case MFB_FLIST: mfbReply(type, 0); break;                         // no file store on this gauge
     case MFB_BAUD: {                                                  // BAUD: payload = speed (u32, little endian): 230400 / 460800 / 921600, or 115200 to go back. The answer still leaves at the old speed, then the port changes; the app does the same when it has read it
       uint32_t b = n >= 4 ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) : 0;
-      if (b != 115200 && b != 230400 && b != 460800 && b != 921600) { mfbReply(type, 2); break; }
+      if (mfbVia == 1 || (b != 115200 && b != 230400 && b != 460800 && b != 921600)) { mfbReply(type, 2); break; }       // (asked over Bluetooth: refused, that link has no speed to change)
       mfbReply(type, 0, p, 4); mfbSetBaud(b);
     } break;
     case MFB_SENSORS: case MFB_LIVE: case MFB_LOGGET: case MFB_PIDS: case MFB_TRIP: case MFB_INFO: case MFB_CODES: case MFB_GRAPH: mfbSync(type, p, n); break;
@@ -1086,13 +1104,95 @@ static void mfbParse(uint8_t* B, uint16_t& N, uint8_t v) {
     }
   }
 }
-static void mfbFeed(uint8_t v) { mfbParse(mfbB, mfbN, v); }
+static void mfbFeed(uint8_t v) { mfbVia = 0; mfbParse(mfbB, mfbN, v); }
+
+// ---------- Jet Honda APP over Bluetooth LE (Nordic UART service: the app already knows it as a Smart Gauge) ----------
+// The gauge is the BLE peripheral "Jet Smart Gauge"; the phone writes MFB-LINK frames to the RX characteristic and gets the answers as notifications on TX (no pairing code).
+// The phone never touches the car or the K wire by itself: it asks the gauge. The USB port keeps answering the same frames, so a cable still works as before.
+#define APP_BLE_NAME "Jet Smart Gauge"                                    // the name the Jet Honda APP looks for
+#ifndef UPD_BUILD
+#define APP_NUS_SVC "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define APP_NUS_RX  "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define APP_NUS_TX  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+#define APP_BLE_MIN_HEAP 90000                                            // free heap needed before the BLE stack is started
+static bool bleReady = false;
+static BLEServer* appSrv = nullptr; static BLECharacteristic* appTx = nullptr;
+static volatile uint16_t appMtu = 23, appConnId = 0; static bool appAdv = false;
+static uint8_t appRx[768]; static volatile uint16_t appH = 0, appT = 0;     // what the phone wrote (BLE task) -> mfbPoll
+static portMUX_TYPE appMux = portMUX_INITIALIZER_UNLOCKED;
+static void appRxClear() { portENTER_CRITICAL(&appMux); appH = 0; appT = 0; portEXIT_CRITICAL(&appMux); mfbN2 = 0; }
+static uint32_t appTryAt = 0;                                            // when the BLE server was last tried (a failed try waits 20 s)
+class AppSrvCb : public BLEServerCallbacks {
+  void onConnect(BLEServer* s, esp_ble_gatts_cb_param_t* p) override {
+    appConn = true; appMtu = 23; appConnId = p->connect.conn_id; appAdv = false; appRxClear();
+    s->updateConnParams(p->connect.remote_bda, 12, 24, 0, 500);          // 15-30 ms between connection events: quick answers, air time to spare
+  }
+  void onDisconnect(BLEServer*) override { appConn = false; appMtu = 23; appAdv = false; appRxClear(); }                 // appBleTick advertises again
+  void onMtuChanged(BLEServer*, esp_ble_gatts_cb_param_t* p) override { appMtu = p->mtu.mtu; }
+};
+class AppRxCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {                           // BLE task: only store the bytes, mfbPoll answers them
+    std::string v = c->getValue();
+    portENTER_CRITICAL(&appMux);
+    for (size_t i = 0; i < v.size(); i++) { uint16_t nx = (uint16_t)((appH + 1) % sizeof appRx); if (nx == appT) break; appRx[appH] = (uint8_t)v[i]; appH = nx; }
+    portEXIT_CRITICAL(&appMux);
+  }
+};
+static void appBlePump() {                                                // inside mfbPoll: the bytes of the phone go through the BLE frame buffer
+  for (;;) {
+    uint8_t t[32]; int n = 0;
+    portENTER_CRITICAL(&appMux); while (n < 32 && appT != appH) { t[n++] = appRx[appT]; appT = (uint16_t)((appT + 1) % sizeof appRx); } portEXIT_CRITICAL(&appMux);
+    if (!n) break;
+    for (int i = 0; i < n; i++) { mfbVia = 1; mfbParse(mfbB2, mfbN2, t[i]); }
+  }
+  mfbVia = 0;
+}
+static void appBleSend(const uint8_t* b, uint16_t n) {                   // one frame = a few notifications (at most MTU - 3 bytes each, 20 until the phone asks for more)
+  if (!appConn || !appTx) return;
+  uint16_t chunk = appMtu > 23 ? (uint16_t)(appMtu - 3) : 20; if (chunk > 180) chunk = 180;
+  for (uint16_t o = 0; o < n && appConn; o = (uint16_t)(o + chunk)) { uint16_t c = (uint16_t)min<int>(chunk, n - o); appTx->setValue((uint8_t*)(b + o), c); appTx->notify(); vTaskDelay(n > 400 ? 12 : 3); }
+}
+static bool appBleUp() {                                                  // the BLE stack + the Nordic UART server (once)
+  if (appSrv) return true;
+  if (!bleReady && ESP.getFreeHeap() < APP_BLE_MIN_HEAP) return false;   // not enough memory for the BLE stack: tried again in 20 s
+  if (!bleReady) { BLEDevice::init(APP_BLE_NAME); BLEDevice::setMTU(185); bleReady = true; }
+  appSrv = BLEDevice::createServer(); appSrv->setCallbacks(new AppSrvCb());
+  BLEService* sv = appSrv->createService(APP_NUS_SVC);
+  appTx = sv->createCharacteristic(APP_NUS_TX, BLECharacteristic::PROPERTY_NOTIFY); appTx->addDescriptor(new BLE2902());
+  BLECharacteristic* rx = sv->createCharacteristic(APP_NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR); rx->setCallbacks(new AppRxCb());
+  sv->start();
+  BLEAdvertising* adv = BLEDevice::getAdvertising(); adv->addServiceUUID(APP_NUS_SVC); adv->setScanResponse(true);
+  appAdv = false;
+  return true;
+}
+static void appBleTick() {                                                // appBleTask: starts / stops the phone link, keeps it advertising while nobody is connected
+  if (!appBleOn) {                                                        // switched off: no advertising, a connected phone is let go (the BLE stack itself stays as it is)
+    if (appSrv && appAdv) { BLEDevice::getAdvertising()->stop(); appAdv = false; }
+    if (appSrv && appConn) appSrv->disconnect(appConnId);
+    return;
+  }
+  if (!appSrv) {
+    uint32_t now = millis(); if (appTryAt && now - appTryAt < 20000) return;
+    appTryAt = now ? now : 1;
+    if (!appBleUp()) return;
+  }
+  if (!appConn && !appAdv) { BLEDevice::getAdvertising()->start(); appAdv = true; }
+}
+static bool appBleStarted() { return appSrv != nullptr; }
+#else
+static bool appBleStarted() { return false; }                             // the updater image has no Bluetooth: tiny stand-ins
+static void appBlePump() {}
+static void appBleSend(const uint8_t*, uint16_t) {}
+static void appBleTick() {}
+#endif
+static void appBleTask(void*) { vTaskDelay(1500); for (;;) { appBleTick(); vTaskDelay(250); } }
 
 static void mfbPoll() {
   bool lk = mfbMx && xSemaphoreTake(mfbMx, 0) == pdTRUE;
   if (mfbMx && !lk) return;                                           // the other task is serving the app right now
   if (mfbBaud != 115200 && (uint32_t)(millis() - mfbSeenAt) > 2000) mfbSetBaud(115200);     // the app is gone (closed, crashed, cable pulled): back to the speed every start begins with
   while (Serial.available()) mfbFeed((uint8_t)Serial.read());
+  appBlePump();                                                       // ... and what the phone wrote over Bluetooth LE
   if (lk) xSemaphoreGive(mfbMx);
 }
 static void mfbTask(void*) { for (;;) { if (linkMode != 1) mfbPoll(); vTaskDelay(1); } }       // car mode: obdTask is busy with the car, so the app link has its own little task
@@ -1707,7 +1807,7 @@ static void subHeader(StrId title, StrId rightId, bool hasRight) {
   chipBox(9, 4, 64, 20, false); chevron(22, 14, -1, T.text); lab(S_BACK, LB_BTNM, 46, chipBy(4, 20), T.text, AL_C, 44);
   lab(title, LB_TTL, 160, thai ? 22 : 20, T.text, AL_C, 150);
   if (hasRight) chipId(rightId, 247, 4, 64, 20, false);
-  if (mfbLinked()) {                                                   // the Jet Honda APP is on the USB port: the mark sits left of the right chip, or of the version text on the setup pages
+  if (appLinked() && title != S_APPTTL) {                              // the Jet Honda APP is there (USB / Bluetooth): the mark sits left of the right chip, or of the version text on the setup pages (the APP page has its own)
     bool ver = title == S_CRPCAL || title == S_CRPCALT;
     appSyncMark(hasRight || title == S_SETUP2 ? 232.0f : ver ? 311.0f - textW(F_LM, FW_VERSION) - 14.0f : 299.0f, 14.0f);
   }
@@ -1993,7 +2093,7 @@ static void graphSample() {
 static void loadPrefs() {
   prefs.begin("gauge", true);
   firstRun = !prefs.isKey("inv");
-  thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true);
+  thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
   shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80); int th = prefs.getInt("theme", 0);
   dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0);
 #ifdef TFT_INVERSION_ON
@@ -2024,7 +2124,7 @@ static void loadPrefs() {
 }
 static void savePrefs() {
   prefs.begin("gauge", false);
-  prefs.putBool("thai", thai); prefs.putBool("warn", warnOn); prefs.putBool("park", parkOn); prefs.putBool("colr", colorful); prefs.putBool("afrrec", afrRec); prefs.putUChar("dmain", dashMain);
+  prefs.putBool("thai", thai); prefs.putBool("warn", warnOn); prefs.putBool("park", parkOn); prefs.putBool("colr", colorful); prefs.putBool("afrrec", afrRec); prefs.putBool("appble", appBleOn); prefs.putUChar("dmain", dashMain);
   prefs.putInt("shift", shiftRpm); prefs.putInt("theme", theme); prefs.putInt("bright", bright); prefs.putBytes("slots", slots, 6); prefs.putBool("slc", slotsCustom);
   prefs.putInt("tank", tankL); prefs.putInt("fcal", fuelCal); prefs.putInt("crpfs2", crpFs); prefs.putInt("crpv0", crpV0); prefs.putInt("crptrim", crpTrim); prefs.putInt("crpsrc", crpSrc); prefs.putBool("inv", invScreen); prefs.putInt("veh", vehModel); prefs.putInt("proto", lastProto); prefs.putInt("uproto", userProto);
   prefs.putBool("unitl", unitL100);
@@ -2187,8 +2287,8 @@ static void topBar(float rpm) {
   else lab(sid, LB_SM, 22, thai ? 17 : 16, T.dim);
   const char* rt = barRight();                                       // right side: the bus / protocol, or the firmware version while there is no link
   if (rt[0]) txt(F_LM, rt, 311, 16, T.dim, AL_R);
-  {                                                                  // the Jet Honda APP button, always there: dim = no app on the USB port, accent = linked (the icon turns while the app is asking); a tap opens the APP page
-    bool lk = mfbLinked(); uint16_t ic = lk ? T.accL : T.dim;
+  {                                                                  // the Jet Honda APP button, always there: dim = no app, accent = linked (Bluetooth or USB) (the icon turns while the app is asking); a tap opens the APP page
+    bool lk = appLinked(); uint16_t ic = lk ? T.accL : T.dim;
     float icx = appBarX();
     syncIcon(icx, 12.0f, ic, mfbBusy() ? (float)(uiNow % 1200) * (6.2831853f / 1200.0f) : 0.6f);
     char an[32]; carName(an, sizeof an); int nw = an[0] ? min(150, textW(F_UM, an)) : 100, lw = textW(F_LM, "APP");      // "APP" only where the car name (centred) leaves room
@@ -2641,10 +2741,10 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
   }
   if (type == MFB_INFO) {                                             // link, settings, the six dash tiles, vehicle, ECU info, readiness monitors
     uint8_t* o = mfbO; int m = 0; char b[32]; int em = effModel();
-    o[0] = 1; o[1] = linkMode; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (monValid ? 128 : 0));
+    o[0] = 1; o[1] = linkMode; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (appConn ? 64 : 0) | (monValid ? 128 : 0));
     o[3] = (uint8_t)protoNum; o[4] = (uint8_t)constrain((int)dtcCount, 0, 255); o[5] = (uint8_t)codeState;
     mP16(o, 6, em >= 0 ? em : 65535); mP16(o, 8, shiftRpm); o[10] = (uint8_t)constrain(tankL, 0, 255); o[11] = (uint8_t)constrain(fuelCal, 0, 255); o[12] = (uint8_t)constrain(bright, 0, 255); o[13] = (uint8_t)theme;
-    o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0));
+    o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0) | (appBleOn ? 128 : 0));
     o[15] = dashMain; for (int i = 0; i < 6; i++) o[16 + i] = slots[i];
     mP32(o, 22, monRaw); uint8_t kn = klIdN > 10 ? 10 : klIdN; o[26] = kn; memset(o + 27, 0, 10); memcpy(o + 27, klId, kn); m = 37;
     mfbStr(o, m, FW_VERSION, 12); carName(b, sizeof b); mfbStr(o, m, b, 27); mfbStr(o, m, vinBuf, 17); mfbStr(o, m, ecuName, 23); mfbStr(o, m, calId, 19);
@@ -3655,17 +3755,20 @@ static void tapBus(int x, int y, bool first) {
   }
 }
 
-// ---------- APP page: the Jet Honda APP on the USB port (opened from the app button on the top bar) ----------
+// ---------- APP page: the Jet Honda APP over Bluetooth LE (opened from the app button on the top bar) ----------
 static Page appFrom = PG_DASH;                                       // the page the app button was tapped on: Back returns there
 static void drawApp() {
   subHeader(S_APPTTL, S_COUNT, false);
-  bool lk = mfbLinked(), busy = mfbBusy(); char b[40];
+  chipS("BT", 247, 4, 64, 20, appBleOn);                              // Bluetooth on / off (kept in the settings)
+  bool lk = appLinked(), busy = mfbBusy(); char b[40];
+  StrId st = lk ? S_APPOK : !appBleOn ? S_APPOFF : (!appBleStarted() && millis() > 8000) ? S_APPNOBT : S_APPWAIT;
+  uint16_t sc = lk ? T.good : !appBleOn ? T.dim : T.warn;
   if (lk) { halo(9, 32, 302, 26, 9, T.acc, 2); rr(9, 32, 302, 26, 9, T.panel2, T.acc); } else rr(9, 32, 302, 26, 9, T.panel2, T.line);
   syncIcon(27.0f, 45.0f, lk ? T.accL : T.dim, busy ? (float)(uiNow % 1200) * (6.2831853f / 1200.0f) : 0.6f);
-  lab(lk ? S_APPOK : S_APPWAIT, LB_BTNM, 46, thai ? 50 : 49, lk ? T.good : T.warn, AL_L, 250);
+  lab(st, LB_BTNM, 46, thai ? 50 : 49, sc, AL_L, 250);
   tile(9, 64, 302, 64);
-  lab(S_APPSPEED, LB_TILE, 18, tby(78), T.dim);
-  snprintf(b, sizeof b, "%lu", (unsigned long)(lk ? mfbBaud : 115200)); txt(F_UM, b, 303, 79, lk ? T.text : T.dim, AL_R);
+  lab(S_APPNAME, LB_TILE, 18, tby(78), T.dim);
+  txt(F_UM, APP_BLE_NAME, 303, 79, appBleOn ? T.text : T.dim, AL_R);
   lab(S_APPLAST, LB_TILE, 18, tby(98), T.dim);
   if (mfbSeen) { uint32_t ago = millis() - mfbSeenAt; if (ago < 10000) snprintf(b, sizeof b, "%u.%u s", (unsigned)(ago / 1000), (unsigned)(ago % 1000 / 100)); else if (ago < 6000000) snprintf(b, sizeof b, "%u s", (unsigned)(ago / 1000)); else strcpy(b, "--"); txt(F_UM, b, 303, 99, lk ? T.text : T.dim, AL_R); }
   else txt(F_UM, "--", 303, 99, T.dim, AL_R);
@@ -3677,11 +3780,12 @@ static void drawApp() {
   lab(S_APPH2, LB_ROW, 18, thai ? 182 : 181, T.text, AL_L, 284);
   lab(S_APPH3, LB_ROW, 18, thai ? 198 : 197, T.dim, AL_L, 284);
   tile(9, 210, 302, 26, 8);
-  lab(S_APPUSB, LB_ROW, 160, thai ? 227 : 226, T.dim, AL_C, 290);
+  lab(S_APPBTLINK, LB_ROW, 160, thai ? 227 : 226, T.dim, AL_C, 290);
 }
 static void tapApp(int x, int y, bool first) {
   if (!first) return;
-  if (hitBack(x, y)) nav(appFrom == PG_APP ? PG_DASH : appFrom);
+  if (hitBack(x, y)) { nav(appFrom == PG_APP ? PG_DASH : appFrom); return; }
+  if (hit(x, y, 247, 4, 64, 20)) { appBleOn = !appBleOn; saveSoon(); }       // Bluetooth on / off: the server stops advertising at once, a connected phone is let go
 }
 
 // ---------- vehicle ----------
@@ -4576,6 +4680,9 @@ void setup() {
   scr = PG_SPLASH; splashAt = millis(); redraw = true; updateWants();
   xTaskCreatePinnedToCore(obdTask, "obd", 16384, nullptr, 1, nullptr, 0);   // the OBD / app-link task: generous stack (the Honda table / app sync code keeps a few buffers on it)
   xTaskCreatePinnedToCore(mfbTask, "mfb", 6144, nullptr, 1, nullptr, 1);     // the Jet Honda APP link while the car mode is on (the K-line mode serves it inside obdTask)
+#ifndef UPD_BUILD
+  xTaskCreatePinnedToCore(appBleTask, "appble", 8192, nullptr, 1, nullptr, 1);   // Bluetooth LE for the Jet Honda APP: starts the server, keeps it advertising
+#endif
 }
 
 void loop() {
