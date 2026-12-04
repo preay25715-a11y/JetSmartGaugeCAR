@@ -8,6 +8,7 @@
 //         PIDs the car lists but never answers are tried again ever more rarely (one retry per 12 rounds at most), a missing PID in a combined CAN request no longer shrinks the request.
 // v1.3.4: no lambda from the car: the AFR comes from the narrow band O2 voltage (PID 14, else 15) as an estimate, marked ~O2 on the screens.
 // v1.3.5: the petrol AFR log opens on a zoom view: a small map of the whole table and a lens of 5 x 5 cells with the average AFR written in big figures (follows the car, tap to pick); the chip next to REC switches to the whole map.
+// v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -34,7 +35,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.3.5"
+#define FW_VERSION "v1.3.6"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -2040,7 +2041,7 @@ static void applyInvert() { tft.invertDisplay(invScreen); }
 // =====================================================================================
 //  Screens
 // =====================================================================================
-enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BUS, PG_VEH, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN };
+enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BUS, PG_VEH, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN, PG_APP };
 static Page scr = PG_SPLASH;
 static bool redraw = true;
 static void applyFlip() { tft.setRotation(flipScr ? 3 : 1); invalidatePanel(); redraw = true; }      // the picture is turned 180 degrees; every band is sent again
@@ -2173,6 +2174,9 @@ static void shiftStrip(float rpm) {
     rr(SPX[i], 24, 19, 4, 2, lit ? col : T.dark);
   }
 }
+static const char* barRight() { const char* pn = linkState == 2 ? (linkMode == 1 ? "HONDA" : protoName(protoNum)) : ""; return pn[0] ? pn : linkState != 2 ? FW_VERSION : ""; }
+static float appBarX() { const char* rt = barRight(); int rw = rt[0] ? textW(F_LM, rt) : 0; return 311.0f - rw - (rw ? 14.0f : 8.0f); }     // x of the app icon on the top bar
+static bool topBarPage(Page p) { return p == PG_DASH || p == PG_DATA || p == PG_ALL || p == PG_GRAPH || p == PG_TRIP || p == PG_PEAKS || p == PG_CODES || p == PG_STATUS || p == PG_FREEZE || p == PG_ECU || p == PG_SETUP || p == PG_LOG; }
 static void topBar(float rpm) {
   bool linkOk = linkState == 2;
   uint16_t dc = linkOk ? T.good : T.warn;
@@ -2181,13 +2185,12 @@ static void topBar(float rpm) {
   if (demoMode) txt(F_LM, "DEMO", 22, 16, T.warn);                                    // the simulated car: amber, so it is never taken for the real one
   else if (linkState == 2) txt(F_LM, linkMode == 1 ? "K-LINE" : "OBD-II", 22, 16, T.dim);
   else lab(sid, LB_SM, 22, thai ? 17 : 16, T.dim);
-  const char* pn = linkState == 2 ? (linkMode == 1 ? "HONDA" : protoName(protoNum)) : "";
-  const char* rt = pn[0] ? pn : linkState != 2 ? FW_VERSION : "";               // right side: the bus / protocol, or the firmware version while there is no link
+  const char* rt = barRight();                                       // right side: the bus / protocol, or the firmware version while there is no link
   if (rt[0]) txt(F_LM, rt, 311, 16, T.dim, AL_R);
-  if (mfbLinked()) {                                                 // the Jet Honda APP is on the USB port: the sync icon (it turns while the app is asking), and "APP" when there is room
-    uint16_t ic = mfbBusy() ? T.accL : T.dim; int rw = rt[0] ? textW(F_LM, rt) : 0;
-    float icx = 311.0f - rw - (rw ? 14.0f : 8.0f);
-    appSyncMark(icx, 12.0f);
+  {                                                                  // the Jet Honda APP button, always there: dim = no app on the USB port, accent = linked (the icon turns while the app is asking); a tap opens the APP page
+    bool lk = mfbLinked(); uint16_t ic = lk ? T.accL : T.dim;
+    float icx = appBarX();
+    syncIcon(icx, 12.0f, ic, mfbBusy() ? (float)(uiNow % 1200) * (6.2831853f / 1200.0f) : 0.6f);
     char an[32]; carName(an, sizeof an); int nw = an[0] ? min(150, textW(F_UM, an)) : 100, lw = textW(F_LM, "APP");      // "APP" only where the car name (centred) leaves room
     if (icx - 10 - lw - 3 >= 160 + nw / 2 + 8) txt(F_LM, "APP", (int)icx - 11, 16, ic, AL_R);
   }
@@ -3652,6 +3655,35 @@ static void tapBus(int x, int y, bool first) {
   }
 }
 
+// ---------- APP page: the Jet Honda APP on the USB port (opened from the app button on the top bar) ----------
+static Page appFrom = PG_DASH;                                       // the page the app button was tapped on: Back returns there
+static void drawApp() {
+  subHeader(S_APPTTL, S_COUNT, false);
+  bool lk = mfbLinked(), busy = mfbBusy(); char b[40];
+  if (lk) { halo(9, 32, 302, 26, 9, T.acc, 2); rr(9, 32, 302, 26, 9, T.panel2, T.acc); } else rr(9, 32, 302, 26, 9, T.panel2, T.line);
+  syncIcon(27.0f, 45.0f, lk ? T.accL : T.dim, busy ? (float)(uiNow % 1200) * (6.2831853f / 1200.0f) : 0.6f);
+  lab(lk ? S_APPOK : S_APPWAIT, LB_BTNM, 46, thai ? 50 : 49, lk ? T.good : T.warn, AL_L, 250);
+  tile(9, 64, 302, 64);
+  lab(S_APPSPEED, LB_TILE, 18, tby(78), T.dim);
+  snprintf(b, sizeof b, "%lu", (unsigned long)(lk ? mfbBaud : 115200)); txt(F_UM, b, 303, 79, lk ? T.text : T.dim, AL_R);
+  lab(S_APPLAST, LB_TILE, 18, tby(98), T.dim);
+  if (mfbSeen) { uint32_t ago = millis() - mfbSeenAt; if (ago < 10000) snprintf(b, sizeof b, "%u.%u s", (unsigned)(ago / 1000), (unsigned)(ago % 1000 / 100)); else if (ago < 6000000) snprintf(b, sizeof b, "%u s", (unsigned)(ago / 1000)); else strcpy(b, "--"); txt(F_UM, b, 303, 99, lk ? T.text : T.dim, AL_R); }
+  else txt(F_UM, "--", 303, 99, T.dim, AL_R);
+  lab(S_APPCOUNT, LB_TILE, 18, tby(118), T.dim);
+  if (mfbSeen) { snprintf(b, sizeof b, "%lu", (unsigned long)mfbFrames); txt(F_UM, b, 303, 119, T.text, AL_R); } else txt(F_UM, "--", 303, 119, T.dim, AL_R);
+  tile(9, 132, 302, 74);
+  lab(S_APPHOW, LB_TILE, 18, tby(146), T.dim);
+  lab(S_APPH1, LB_ROW, 18, thai ? 166 : 165, T.text, AL_L, 284);
+  lab(S_APPH2, LB_ROW, 18, thai ? 182 : 181, T.text, AL_L, 284);
+  lab(S_APPH3, LB_ROW, 18, thai ? 198 : 197, T.dim, AL_L, 284);
+  tile(9, 210, 302, 26, 8);
+  lab(S_APPUSB, LB_ROW, 160, thai ? 227 : 226, T.dim, AL_C, 290);
+}
+static void tapApp(int x, int y, bool first) {
+  if (!first) return;
+  if (hitBack(x, y)) nav(appFrom == PG_APP ? PG_DASH : appFrom);
+}
+
 // ---------- vehicle ----------
 static int vehStep = 0, vehBrandSel = 0, vehPg = 0;
 static const int VBX[2] = {9, 161};
@@ -4387,6 +4419,7 @@ static void drawScene() {
     case PG_CRP: drawCrpCal(); break;
     case PG_CRPCAL: drawCrpCalib(); break;
     case PG_LISTEN: drawListen(); break;
+    case PG_APP: drawApp(); break;
   }
 #endif
 }
@@ -4444,6 +4477,7 @@ static void handleTouch(int x, int y, bool first) {
   tapUpd(x, y, first);
 #else
   if (alertOn != AK_NONE) { tapAlert(x, y, first); return; }
+  if (first && topBarPage(scr) && hit(x, y, (int)appBarX() - 38, 0, 52, 30)) { appFrom = scr; nav(PG_APP); return; }       // the app button on the top bar
   switch (scr) {
     case PG_SPLASH:
       if (!first) return;
@@ -4468,6 +4502,7 @@ static void handleTouch(int x, int y, bool first) {
     case PG_CRP: tapCrpCal(x, y, first); return;
     case PG_CRPCAL: tapCrpCalib(x, y, first); return;
     case PG_LISTEN: tapListen(x, y, first); return;
+    case PG_APP: tapApp(x, y, first); return;
   }
 #endif
 }
