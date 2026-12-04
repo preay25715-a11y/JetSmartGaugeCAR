@@ -10,6 +10,7 @@
 // v1.3.5: the petrol AFR log opens on a zoom view: a small map of the whole table and a lens of 5 x 5 cells with the average AFR written in big figures (follows the car, tap to pick); the chip next to REC switches to the whole map.
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
+// v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -41,7 +42,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.0"
+#define FW_VERSION "v1.4.1"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -56,7 +57,7 @@ static bool warnOn = true, parkOn = true;
 static bool afrRec = true;                       // REC of the petrol AFR map (the rpm tables always log)
 static bool appBleOn = true;                     // the phone link over Bluetooth LE (Jet Honda APP, Nordic UART): off = no BLE advertising at all (APP page)
 static bool colorful = true;                     // each reading in its own colour, rainbow tacho (off = the old white / blue look)
-enum { D_TRIP = 300, D_AVGS, D_DRIVE, D_PKRPM, D_PKSPD, D_PKCOOL, D_MINB };       // K-line mode: derived readings on the data page (trip, this drive's peaks)
+enum { D_TRIP = 300, D_AVGS, D_DRIVE, D_PKRPM, D_PKSPD, D_PKCOOL, D_MINB, D_TFUEL, D_ECOAVG, D_ECONOW, D_PKINT, D_MAXB };       // K-line mode: derived readings on the data page (trip, fuel, this drive's peaks)
 static int shiftRpm = 6500, bright = 80, tankL = 44, fuelCal = 100;
 static bool invScreen = false;                   // panel colour polarity (runtime INVON / INVOFF)
 static uint8_t dashMain = 0;                      // dash centre shows 0 speed, 1 CRP volts, 2 AFR
@@ -183,35 +184,43 @@ static const char* modelFromVin(int brand, const char* vin) {
 // ---------- PID table (Mode 01) ----------
 struct Pid { uint8_t id; const char* name; const char* unit; uint8_t dec; float mn, mx; char drv; };
 static const Pid PIDS[] = {
-  {0x04, "Calculated engine load", "%", 0, 0, 100, 'l'}, {0x05, "Coolant temperature", "C", 0, 40, 88, 't'},
-  {0x06, "Short fuel trim B1", "%", 1, -6, 6, 'o'}, {0x07, "Long fuel trim B1", "%", 1, 1, 3, 'c'},
-  {0x08, "Short fuel trim B2", "%", 1, -6, 6, 'o'}, {0x09, "Long fuel trim B2", "%", 1, 1, 3, 'c'},
-  {0x0A, "Fuel pressure", "kPa", 0, 250, 380, 'l'}, {0x0B, "Intake manifold pressure", "kPa", 0, 32, 98, 'l'},
-  {0x0C, "Engine speed", "rpm", 0, 0, 7000, 'r'}, {0x0D, "Vehicle speed", "km/h", 0, 0, 110, 's'},
-  {0x0E, "Timing advance", "deg", 0, 8, 34, 'l'}, {0x0F, "Intake air temp", "C", 0, 30, 38, 't'},
-  {0x10, "Mass air flow", "g/s", 1, 2, 24, 'l'}, {0x11, "Throttle position", "%", 0, 8, 50, 'l'},
-  {0x14, "O2 B1S1 voltage", "V", 2, 0.1f, 0.9f, 'o'}, {0x15, "O2 B1S2 voltage", "V", 2, 0.55f, 0.75f, 'c'},
-  {0x1F, "Run time since start", "s", 0, 0, 3600, 'k'}, {0x21, "Distance with MIL on", "km", 0, 0, 0, 'c'},
-  {0x22, "Fuel rail pressure (rel)", "kPa", 0, 300, 420, 'c'}, {0x23, "Fuel rail pressure (gauge)", "kPa", 0, 6000, 6500, 'c'},
-  {0x24, "O2 B1S1 lambda", "", 2, 0.97f, 1.03f, 'o'},
+  {0x03, "Fuel system status", "", 0, 2, 2, 'c'}, {0x04, "Calculated engine load", "%", 0, 0, 100, 'l'},
+  {0x05, "Coolant temperature", "C", 0, 40, 88, 't'}, {0x06, "Short fuel trim B1", "%", 1, -6, 6, 'o'},
+  {0x07, "Long fuel trim B1", "%", 1, 1, 3, 'c'}, {0x08, "Short fuel trim B2", "%", 1, -6, 6, 'o'},
+  {0x09, "Long fuel trim B2", "%", 1, 1, 3, 'c'}, {0x0A, "Fuel pressure", "kPa", 0, 250, 380, 'l'},
+  {0x0B, "Intake manifold pressure", "kPa", 0, 32, 98, 'l'}, {0x0C, "Engine speed", "rpm", 0, 0, 7000, 'r'},
+  {0x0D, "Vehicle speed", "km/h", 0, 0, 110, 's'}, {0x0E, "Timing advance", "deg", 0, 8, 34, 'l'},
+  {0x0F, "Intake air temp", "C", 0, 30, 38, 't'}, {0x10, "Mass air flow", "g/s", 1, 2, 24, 'l'},
+  {0x11, "Throttle position", "%", 0, 8, 50, 'l'}, {0x14, "O2 B1S1 voltage", "V", 2, 0.1f, 0.9f, 'o'},
+  {0x15, "O2 B1S2 voltage", "V", 2, 0.55f, 0.75f, 'c'}, {0x18, "O2 B2S1 voltage", "V", 2, 0.1f, 0.9f, 'o'},
+  {0x19, "O2 B2S2 voltage", "V", 2, 0.55f, 0.75f, 'c'}, {0x1F, "Run time since start", "s", 0, 0, 3600, 'k'},
+  {0x21, "Distance with MIL on", "km", 0, 0, 0, 'c'}, {0x22, "Fuel rail pressure (rel)", "kPa", 0, 300, 420, 'c'},
+  {0x23, "Fuel rail pressure (gauge)", "kPa", 0, 6000, 6500, 'c'}, {0x24, "O2 B1S1 lambda", "", 2, 0.97f, 1.03f, 'o'},
+  {0x25, "O2 B1S2 lambda", "", 2, 0.97f, 1.03f, 'o'}, {0x28, "O2 B2S1 lambda", "", 2, 0.97f, 1.03f, 'o'},
   {0x2C, "Commanded EGR", "%", 0, 0, 18, 'l'}, {0x2D, "EGR error", "%", 1, -3, 3, 'o'},
   {0x2E, "Commanded evap purge", "%", 0, 0, 40, 'l'}, {0x2F, "Fuel tank level", "%", 0, 62, 62, 'c'},
   {0x30, "Warm-ups since clear", "", 0, 41, 41, 'c'}, {0x31, "Distance since clear", "km", 0, 312, 312, 'c'},
   {0x32, "Evap vapor pressure", "Pa", 0, -300, 300, 'o'}, {0x33, "Barometric pressure", "kPa", 0, 100, 100, 'c'},
   {0x34, "O2 B1S1 current", "mA", 2, -2, 2, 'o'}, {0x3C, "Catalyst temp B1S1", "C", 0, 200, 612, 't'},
-  {0x3E, "Catalyst temp B1S2", "C", 0, 180, 540, 't'}, {0x42, "Control module voltage", "V", 1, 13.8f, 14.3f, 'o'},
+  {0x3D, "Catalyst temp B2S1", "C", 0, 200, 612, 't'}, {0x3E, "Catalyst temp B1S2", "C", 0, 180, 540, 't'},
+  {0x3F, "Catalyst temp B2S2", "C", 0, 180, 540, 't'}, {0x42, "Control module voltage", "V", 1, 13.8f, 14.3f, 'o'},
   {0x43, "Absolute load", "%", 0, 15, 85, 'l'}, {0x44, "Commanded lambda", "", 2, 0.97f, 1.03f, 'o'},
   {0x45, "Relative throttle", "%", 0, 0, 45, 'l'}, {0x46, "Ambient air temp", "C", 0, 32, 32, 'c'},
-  {0x47, "Absolute throttle B", "%", 0, 8, 50, 'l'}, {0x49, "Accelerator pedal D", "%", 0, 5, 55, 'l'},
-  {0x4A, "Accelerator pedal E", "%", 0, 5, 55, 'l'}, {0x4C, "Commanded throttle", "%", 0, 8, 50, 'l'},
+  {0x47, "Absolute throttle B", "%", 0, 8, 50, 'l'}, {0x48, "Absolute throttle C", "%", 0, 8, 50, 'l'},
+  {0x49, "Accelerator pedal D", "%", 0, 5, 55, 'l'}, {0x4A, "Accelerator pedal E", "%", 0, 5, 55, 'l'},
+  {0x4B, "Accelerator pedal F", "%", 0, 5, 55, 'l'}, {0x4C, "Commanded throttle", "%", 0, 8, 50, 'l'},
   {0x4D, "Time with MIL on", "min", 0, 0, 0, 'c'}, {0x4E, "Time since codes cleared", "min", 0, 420, 420, 'c'},
   {0x51, "Fuel type", "", 0, 1, 1, 'c'}, {0x52, "Ethanol fuel", "%", 0, 0, 0, 'c'},
+  {0x53, "Evap vapor pressure (abs)", "kPa", 1, 99, 101, 'o'}, {0x54, "Evap vapor pressure (alt)", "Pa", 0, -300, 300, 'o'},
+  {0x55, "Short 2nd O2 trim B1", "%", 1, -6, 6, 'o'}, {0x56, "Long 2nd O2 trim B1", "%", 1, 1, 3, 'c'},
+  {0x57, "Short 2nd O2 trim B2", "%", 1, -6, 6, 'o'}, {0x58, "Long 2nd O2 trim B2", "%", 1, 1, 3, 'c'},
   {0x59, "Fuel rail pressure (abs)", "kPa", 0, 6000, 6500, 'c'}, {0x5A, "Relative accel pedal", "%", 0, 5, 55, 'l'},
-  {0x5B, "Hybrid battery life", "%", 0, 60, 60, 'c'},
-  {0x5C, "Engine oil temp", "C", 0, 35, 92, 't'}, {0x5D, "Fuel injection timing", "deg", 1, -2, 8, 'l'},
-  {0x5E, "Engine fuel rate", "L/h", 1, 0.8f, 9, 'l'}, {0x61, "Driver demand torque", "%", 0, 5, 60, 'l'},
-  {0x62, "Actual engine torque", "%", 0, 5, 60, 'l'}, {0x63, "Engine reference torque", "Nm", 0, 130, 130, 'c'},
-  {0x78, "Exhaust gas temp B1S1", "C", 0, 120, 480, 't'},
+  {0x5B, "Hybrid battery life", "%", 0, 60, 60, 'c'}, {0x5C, "Engine oil temp", "C", 0, 35, 92, 't'},
+  {0x5D, "Fuel injection timing", "deg", 1, -2, 8, 'l'}, {0x5E, "Engine fuel rate", "L/h", 1, 0.8f, 9, 'l'},
+  {0x61, "Driver demand torque", "%", 0, 5, 60, 'l'}, {0x62, "Actual engine torque", "%", 0, 5, 60, 'l'},
+  {0x63, "Engine reference torque", "Nm", 0, 130, 130, 'c'}, {0x74, "Turbo speed", "rpm", 0, 0, 90000, 'r'},
+  {0x78, "Exhaust gas temp B1S1", "C", 0, 120, 480, 't'}, {0x79, "Exhaust gas temp B2S1", "C", 0, 120, 480, 't'},
+  {0xA6, "Odometer", "km", 1, 123456, 123456, 'c'},
 };
 static const int NPID = sizeof(PIDS) / sizeof(PIDS[0]);
 
@@ -506,28 +515,32 @@ static float decodePid(uint8_t id, const uint8_t* b, int n) {
   float A = b[0], B = n > 1 ? b[1] : 0, Cc = n > 2 ? b[2] : 0, D = n > 3 ? b[3] : 0, AB = A * 256 + B;
   switch (id) {
     case 0x04: case 0x11: case 0x2C: case 0x2E: case 0x2F: case 0x45: case 0x47: case 0x49: case 0x4A:
-    case 0x4C: case 0x52: case 0x5A: case 0x5B: return A * 100 / 255;
+    case 0x4C: case 0x52: case 0x5A: case 0x5B: case 0x48: case 0x4B: return A * 100 / 255;
     case 0x05: case 0x0F: case 0x46: case 0x5C: return A - 40;
-    case 0x06: case 0x07: case 0x08: case 0x09: return (A - 128) * 100 / 128;
+    case 0x06: case 0x07: case 0x08: case 0x09: case 0x55: case 0x56: case 0x57: case 0x58: return (A - 128) * 100 / 128;      // fuel trims, and the secondary (after the catalyst) O2 trims of bank 1 / 2
     case 0x0A: return A * 3;
     case 0x0C: return AB / 4;
     case 0x0E: return A / 2 - 64;
     case 0x10: return AB / 100;
-    case 0x14: case 0x15: return A / 200;
+    case 0x14: case 0x15: case 0x18: case 0x19: return A / 200;
     case 0x1F: case 0x21: case 0x31: case 0x4D: case 0x4E: case 0x63: return AB;
     case 0x22: return AB * 0.079f;
     case 0x23: case 0x59: return AB * 10;
-    case 0x24: case 0x44: return AB * 2 / 65536;
+    case 0x24: case 0x44: case 0x25: case 0x28: return AB * 2 / 65536;
     case 0x2D: return A * 100 / 128 - 100;
     case 0x32: return (float)(int16_t)(uint16_t)AB / 4;
     case 0x34: return (Cc * 256 + D) / 256 - 128;
-    case 0x3C: case 0x3E: return AB / 10 - 40;
+    case 0x3C: case 0x3E: case 0x3D: case 0x3F: return AB / 10 - 40;
     case 0x42: return AB / 1000;
     case 0x43: return AB * 100 / 255;
     case 0x5D: return AB / 128 - 210;
     case 0x5E: return AB * 0.05f;
     case 0x61: case 0x62: return A - 125;
-    case 0x78: return (n >= 3 ? (B * 256 + Cc) : 0) / 10 - 40;     // exhaust gas temperature, sensor 1 of bank 1
+    case 0x78: case 0x79: return (n >= 3 ? (B * 256 + Cc) : 0) / 10 - 40;     // exhaust gas temperature, sensor 1 of bank 1 / 2
+    case 0x53: return AB / 200;                                       // absolute evap vapour pressure (kPa)
+    case 0x54: return AB - 32767;                                      // evap vapour pressure (Pa, signed)
+    case 0x74: return (n >= 3 ? (B * 256 + Cc) : 0) * 10;              // turbocharger A speed (rpm)
+    case 0xA6: return (n >= 4 ? (A * 16777216.0f + B * 65536.0f + Cc * 256.0f + D) : 0) / 10;     // odometer (km)
     default: return A;
   }
 }
@@ -815,7 +828,8 @@ static void noteRpm() {
 static bool plausible(uint8_t pid, float v) {                        // "not available" answers (0xFF..) must never reach the screen as numbers
   switch (pid) {
     case 0x0C: return v < 16000; case 0x10: return v < 650; case 0x42: return v < 40; case 0x5E: return v < 3000;
-    case 0x24: case 0x44: return v < 1.9999f;
+    case 0x24: case 0x44: case 0x25: case 0x28: return v < 1.9999f;
+    case 0xA6: return v < 4000000.0f;
   }
   return true;
 }
@@ -1966,40 +1980,66 @@ static const uint8_t DSET_P[16] = {MI_LAMBDA, MI_LAMBDA, MI_STFT, MI_LTFT, 255, 
 static const uint8_t DSET_D[16] = {MI_LOAD, MI_THR, MI_PEDAL, MI_TORQ, MI_MAP, MI_BOOST, MI_MAF, MI_BARO, MI_RAIL, MI_EGT, MI_INTAKE, MI_COOL, MI_OIL, MI_FRATE, MI_FUEL, MI_RUNT};
 struct DTile { StrId lab; const char* unit; uint8_t dec; int16_t src; float mul; float bmin, bmax; int8_t mi; };
 static const DTile DT_O2B = {S_O2REAR, "V", 2, 0x15, 1, 0, 1, -1}, DT_CMD = {S_CMDLAM, "", 2, 0x44, 1, 0.6f, 1.4f, -1};
-// K-line mode: 16 tiles, the Honda set. 0..8 are readings from the ECU, 200.. are derived on the gauge (trip, peaks)
-static const uint8_t DSET_H[16] = {MI_RPM, MI_SPEED, MI_THR, MI_MAP, MI_COOL, MI_INTAKE, MI_BATT, MI_TIMING, 200, 201, 202, 203, 204, 205, 206, 207};
-static const DTile DT_HX[8] = {{S_INJ, "ms", 2, 0xF1, 1, 0, 0, -1}, {S_DIST, "km", 1, D_TRIP, 1, 0, 0, -1}, {S_ASPD, "km/h", 0, D_AVGS, 1, 0, 0, -1}, {S_DTIME, "min", 0, D_DRIVE, 1, 0, 0, -1},
-                              {S_MAXRPM, "", 0, D_PKRPM, 1, 0, 0, -1}, {S_TOPSPEED, "km/h", 0, D_PKSPD, 1, 0, 0, -1}, {S_MAXCOOL, DEGC, 0, D_PKCOOL, 1, 0, 0, -1}, {S_MINBATT, "V", 1, D_MINB, 1, 0, 0, -1}};
-static void dtileOf(int i, DTile& t) {                           // tile i of the data page for the current vehicle
+// K-line mode: the Honda set. 0..8 are readings from the ECU, 200.. are worked out on the gauge (trip, fuel, peaks). The first 16 are page 1, then the readings the gauge works out from them
+static const int NHX = 23;
+static const uint8_t DSET_H[NHX] = {MI_RPM, MI_SPEED, MI_THR, MI_MAP, MI_COOL, MI_INTAKE, MI_BATT, MI_TIMING, 200, 201, 202, 203, 204, 205, 206, 207,
+                                    MI_BOOST, MI_FRATE, 208, 209, 210, 211, 212};
+static const DTile DT_HX[13] = {{S_INJ, "ms", 2, 0xF1, 1, 0, 0, -1}, {S_DIST, "km", 1, D_TRIP, 1, 0, 0, -1}, {S_ASPD, "km/h", 0, D_AVGS, 1, 0, 0, -1}, {S_DTIME, "min", 0, D_DRIVE, 1, 0, 0, -1},
+                              {S_MAXRPM, "", 0, D_PKRPM, 1, 0, 0, -1}, {S_TOPSPEED, "km/h", 0, D_PKSPD, 1, 0, 0, -1}, {S_MAXCOOL, DEGC, 0, D_PKCOOL, 1, 0, 0, -1}, {S_MINBATT, "V", 1, D_MINB, 1, 0, 0, -1},
+                              {S_FUELUSED, "L", 2, D_TFUEL, 1, 0, 0, -1}, {S_ECOAVG, "km/L", 1, D_ECOAVG, 1, 0, 0, -1}, {S_ECONOW, "km/L", 1, D_ECONOW, 1, 0, 0, -1},
+                              {S_MAXIAT, DEGC, 0, D_PKINT, 1, 0, 0, -1}, {S_MAXBATT, "V", 1, D_MAXB, 1, 0, 0, -1}};
+// OBD-II readings that are not in the metric list: one tile for each of them (shown when the car lists the PID). Fuel loop status (0x03) and fuel type (0x51) are codes: the tile shows the name (pidText)
+#define XTL(lab, unit, dec, src, mul) {lab, unit, dec, src, mul, 0, 0, -1}
+static const DTile XT[] = {
+  XTL(S_STFT2, "%", 1, 0x08, 1), XTL(S_LTFT2, "%", 1, 0x09, 1), XTL(S_FUELPR, "kPa", 0, 0x0A, 1), XTL(S_O2FRONT, "V", 2, 0x14, 1),
+  XTL(S_ABSLOAD, "%", 0, 0x43, 1), XTL(S_RELTHR, "%", 0, 0x45, 1), XTL(S_THRB, "%", 0, 0x47, 1), XTL(S_CMDTHR, "%", 0, 0x4C, 1),
+  XTL(S_PEDE, "%", 0, 0x4A, 1), XTL(S_RELPED, "%", 0, 0x5A, 1), XTL(S_EGRCMD, "%", 0, 0x2C, 1), XTL(S_EGRERR, "%", 1, 0x2D, 1),
+  XTL(S_PURGE, "%", 0, 0x2E, 1), XTL(S_EVAPP, "Pa", 0, 0x32, 1), XTL(S_O2CUR, "mA", 2, 0x34, 1), XTL(S_CATT2, DEGC, 0, 0x3E, 1),
+  XTL(S_RAILREL, "kPa", 0, 0x22, 1), XTL(S_RAILABS, "MPa", 1, 0x59, 0.001f), XTL(S_INJTIM, DEG, 1, 0x5D, 1), XTL(S_DEMTQ, "%", 0, 0x61, 1),
+  XTL(S_REFTQ, "Nm", 0, 0x63, 1), XTL(S_ETH, "%", 0, 0x52, 1), XTL(S_WARMUP, "", 0, 0x30, 1), XTL(S_DISTCLR, "km", 0, 0x31, 1),
+  XTL(S_TIMECLR, "min", 0, 0x4E, 1), XTL(S_DISTMIL, "km", 0, 0x21, 1), XTL(S_TIMEMIL, "min", 0, 0x4D, 1),
+  XTL(S_FUELLOOP, "", 0, 0x03, 1), XTL(S_FUELTYPE, "", 0, 0x51, 1), XTL(S_O2B2S1, "V", 2, 0x18, 1), XTL(S_O2B2S2, "V", 2, 0x19, 1),
+  XTL(S_LAMB1S2, "", 2, 0x25, 1), XTL(S_LAMB2S1, "", 2, 0x28, 1), XTL(S_CATB2S1, DEGC, 0, 0x3D, 1), XTL(S_CATB2S2, DEGC, 0, 0x3F, 1),
+  XTL(S_THRC, "%", 0, 0x48, 1), XTL(S_PEDF, "%", 0, 0x4B, 1), XTL(S_EVAPABS, "kPa", 1, 0x53, 1), XTL(S_EVAPB, "Pa", 0, 0x54, 1),
+  XTL(S_TRIMST1, "%", 1, 0x55, 1), XTL(S_TRIMLT1, "%", 1, 0x56, 1), XTL(S_TRIMST2, "%", 1, 0x57, 1), XTL(S_TRIMLT2, "%", 1, 0x58, 1),
+  XTL(S_TURBORPM, "rpm", 0, 0x74, 1), XTL(S_EGTB2, DEGC, 0, 0x79, 1), XTL(S_ODO, "km", 1, 0xA6, 1),
+};
+static const int NXT = sizeof(XT) / sizeof(XT[0]);
+static void metTile(int m, DTile& t) { const Met& M = MET[m]; t.lab = M.lab; t.unit = M.unit; t.dec = M.dec; t.src = M.src; t.mul = M.mul; t.bmin = M.bmin; t.bmax = M.bmax; t.mi = (int8_t)m; }
+static void dtileOf(int i, DTile& t) {                           // tile i of the data page for the current vehicle (the usual set)
   if (linkMode == 1) {
     int h = DSET_H[i];
     if (h >= 200) { t = DT_HX[h - 200]; return; }
-    const Met& M = MET[h]; t.lab = M.lab; t.unit = M.unit; t.dec = M.dec; t.src = M.src; t.mul = M.mul; t.bmin = M.bmin; t.bmax = M.bmax; t.mi = (int8_t)h; return;
+    metTile(h, t); return;
   }
   const uint8_t* set = vehDiesel() ? DSET_D : DSET_P;
   int m = set[i];
   if (!vehDiesel() && i == 1) { t = DT_CMD; return; }
   if (!vehDiesel() && i == 4) { t = DT_O2B; return; }
-  const Met& M = MET[m]; t.lab = M.lab; t.unit = M.unit; t.dec = M.dec; t.src = M.src; t.mul = M.mul; t.bmin = M.bmin; t.bmax = M.bmax; t.mi = (int8_t)m;
+  metTile(m, t);
 }
 
-static DTile gridT[16]; static int gridN = 0;                    // the tiles on the data page (main)
-static void gridBuild() {                                        // linked to a car: only the readings the car gives, in the usual order, then other readings it has (coolant, battery, RPM ...) until the page is full. Not linked / DEMO: the usual 16
-  bool filter = !demoMode && linkState == 2;
+// The data page (main) is a list of tiles, 16 on a page. Linked to a car (or DEMO): the usual set first (only what the car gives), then every other reading it gives
+// (the metric list, then the other OBD-II readings); K-line: the Honda set, then what the gauge works out from it. Not linked yet: the usual 16.
+static const int GRID_PG = 16, GRID_MAX = 96;
+static DTile gridT[GRID_MAX]; static int gridN = 0, gridPg = 0, gridPages = 1;
+static bool gridHas(int src) { for (int k = 0; k < gridN; k++) if (gridT[k].src == src) return true; return false; }
+static void gridAdd(const DTile& t) { if (gridN < GRID_MAX && !gridHas(t.src)) gridT[gridN++] = t; }
+static void gridBuild() {
+  bool live = demoMode || linkState == 2;                        // the car (or DEMO) tells which readings exist
+  bool filter = !demoMode && linkState == 2;                     // linked: tiles of the usual set that the car does not give are left out
   gridN = 0;
-  if (filter) {
-    for (int i = 0; i < 16; i++) { DTile t; dtileOf(i, t); if (srcSupported(t.src)) gridT[gridN++] = t; }
-    for (int m = 0; m < NMET && gridN < 16; m++) {
-      if (!metSupported(m)) continue;
-      bool dup = false; for (int k = 0; k < gridN; k++) if (gridT[k].src == MET[m].src) dup = true;
-      if (dup) continue;
-      const Met& M = MET[m]; DTile t; t.lab = M.lab; t.unit = M.unit; t.dec = M.dec; t.src = M.src; t.mul = M.mul; t.bmin = M.bmin; t.bmax = M.bmax; t.mi = (int8_t)m;
-      gridT[gridN++] = t;
+  if (live) {
+    int base = linkMode == 1 ? NHX : 16;
+    for (int i = 0; i < base; i++) { DTile t; dtileOf(i, t); if (!filter || srcSupported(t.src)) gridAdd(t); }
+    if (linkMode != 1) {
+      for (int m = 0; m < NMET; m++) if (metSupported(m)) { DTile t; metTile(m, t); gridAdd(t); }
+      for (int i = 0; i < NXT; i++) if (srcSupported(XT[i].src)) gridAdd(XT[i]);
     }
   }
   if (gridN == 0) for (int i = 0; i < 16; i++) dtileOf(i, gridT[gridN++]);          // nothing known yet: the usual page
+  gridPages = (gridN + GRID_PG - 1) / GRID_PG; gridPg = clampi(gridPg, 0, gridPages - 1);
 }
-
 
 // ---------- trip ----------
 static float tDist = 0, tSec = 0, tFuel = 0, tNow = 0, tNowKmL = 0; static bool tEst = false;
@@ -2169,7 +2209,11 @@ static void updateWants() {
   markWant(0x5E, 2); markWant(0x10, 2); markWant(0x24, 2); markWant(0x44, 2);      // fuel rate / air flow / lambda feed the trip and consumption figures all the time
   if (!psup[0x24] && !psup[0x44]) { markWant(0x14, 2); if (!psup[0x14]) markWant(0x15, 2); }      // no lambda from the car: the AFR is estimated from the O2 voltage, which then is read all the time
   if (scr == PG_DASH) { for (int i = 0; i < 6; i++) markSrc(MET[slots[i]].src, 2); markWant(0x11, 2); if (dashMain == 1) markSrc(M_CRP, 2); }      // (the throttle bar under the dial; CRP volts only when they are in the centre)
-  else if (scr == PG_DATA) { gridBuild(); for (int i = 0; i < gridN; i++) markSrc(gridT[i].src, 2); }
+  else if (scr == PG_DATA) {
+    gridBuild();
+    if (gridPages > 1) { int nx = ((gridPg + 1) % gridPages) * GRID_PG; for (int i = nx; i < gridN && i < nx + GRID_PG; i++) markSrc(gridT[i].src, 1); }      // the next page in the background (it has its values when the page chip is tapped; more would slow the tiles on screen) ...
+    for (int i = gridPg * GRID_PG; i < gridN && i < (gridPg + 1) * GRID_PG; i++) markSrc(gridT[i].src, 2);                                                 // ... the tiles on screen at screen rate
+  }
   else if (scr == PG_ALL) {
     for (int i = 0; i < NPID; i++) markWant(PIDS[i].id, 1);
     for (int r = 0; r < ALL_ROWS; r++) { int k = allPg * ALL_ROWS + r; if (k < allN) markWant(PIDS[allIdx[k]].id, 2); }      // the rows that are on screen
@@ -2217,7 +2261,7 @@ static uint16_t hueOf(int src) {                                       // the co
     case 0x5C: return C(255, 170, 90);                                  // oil: amber
     case 0x0F: return C(110, 235, 200);                                 // intake air: mint
     case 0x42: return C(255, 214, 82);                                  // battery: yellow
-    case 0x11: case 0x49: case 0x45: return C(120, 236, 120);           // throttle / pedal: green
+    case 0x11: case 0x49: case 0x45: case 0x47: case 0x4A: case 0x4C: case 0x5A: return C(120, 236, 120);           // throttle / pedal: green
     case 0x0B: case M_BOOST: return C(176, 146, 255);                   // manifold pressure: violet
     case 0x0E: return C(255, 122, 200);                                 // ignition timing: pink
     case 0x04: case 0x43: return C(255, 140, 120);                      // engine load: coral
@@ -2228,6 +2272,8 @@ static uint16_t hueOf(int src) {                                       // the co
     case D_TRIP: return C(130, 200, 255); case D_AVGS: return C(150, 225, 170); case D_DRIVE: return C(200, 190, 255);
     case D_PKRPM: return C(255, 160, 60); case D_PKSPD: return C(255, 200, 120);
     case D_PKCOOL: return C(92, 210, 255); case D_MINB: return C(255, 214, 82);
+    case D_TFUEL: return C(110, 200, 255); case D_ECOAVG: return C(150, 225, 170); case D_ECONOW: return C(120, 236, 120);
+    case D_PKINT: return C(110, 235, 200); case D_MAXB: return C(255, 214, 82);
   }
   return T.text;
 }
@@ -2402,25 +2448,46 @@ static float derivedVal(int s, bool& ok) {                      // K-line mode: 
     case D_PKSPD: ok = pkD.spd > 0; return pkD.spd;
     case D_PKCOOL: ok = pkD.cool > 0; return pkD.cool;
     case D_MINB: ok = pkD.minB > 1 && pkD.minB < 90; return pkD.minB;
+    case D_TFUEL: ok = tFuel > 0.002f; return tFuel;
+    case D_ECOAVG: ok = tDist > 0.2f && tFuel > 0.002f; return ok ? tDist / tFuel : 0;
+    case D_ECONOW: ok = tNowKmL > 0; return tNowKmL;
+    case D_PKINT: ok = pkD.intake > 0; return pkD.intake;
+    case D_MAXB: ok = pkD.maxB > 1 && pkD.maxB < 90; return pkD.maxB;
   }
   ok = false; return 0;
 }
 static const ModeChip DATA_MODES[4] = {{S_MAIN, 9, 44}, {S_ALLPID, 57, 58}, {S_CRPLOG, 119, 64}, {S_AFRLOG, 187, 64}};
 static int dataChips() { return linkMode == 1 ? 2 : 4; }          // the CRP / AFR logs read the car over OBD-II: not offered in the Honda K-line mode
-static void fuelTag() {                                         // Petrol / Diesel / Hybrid: green = read from the car (ECU), grey = from the chosen model until the car has answered
-  StrId id = vehDiesel() ? S_FUELD : vehHybrid() ? S_FUELH : S_FUELP;
-  lab(id, LB_TILE, 311, thai ? 48 : 46, vehFromEcu() ? T.good : T.dim, AL_R);
+static bool pidText(int src, float v, char* b, size_t n) {         // readings that are a code, not a number: the name of the state (EN only, like the units)
+  int c = (int)(v + 0.5f); const char* t = nullptr;
+  if (src == 0x03) t = c == 1 ? "Open cold" : c == 2 ? "Closed" : c == 4 ? "Open load" : c == 8 ? "Open fault" : c == 16 ? "Closed flt" : c == 0 ? "Off" : nullptr;      // fuel system loop status (bank 1)
+  else if (src == 0x51) {                                         // fuel type
+    static const char* const N[] = {"n/a", "Petrol", "Methanol", "Ethanol", "Diesel", "LPG", "CNG", "Propane", "Electric", "Bi-fuel", "Bi-fuel", "Bi-fuel", "Bi-fuel", "Bi-fuel", "Bi-fuel", "Bi-fuel"};
+    t = c >= 0 && c < 16 ? N[c] : nullptr;
+    if (!t) { snprintf(b, n, "Code %d", c); return true; }
+  }
+  if (!t) { snprintf(b, n, "%d", c); return src == 0x03; }
+  snprintf(b, n, "%s", t); return true;
 }
+static StrId fuelTagId() { return vehDiesel() ? S_FUELD : vehHybrid() ? S_FUELH : S_FUELP; }
+static const int FT_MAXW = 30;                                  // the fuel tag is squeezed to this width at most (Thai petrol / hybrid are 36 px), so the page chip has room
+static void fuelTag() {                                         // Petrol / Diesel / Hybrid: green = read from the car (ECU), grey = from the chosen model until the car has answered
+  lab(fuelTagId(), LB_TILE, 311, thai ? 48 : 46, vehFromEcu() ? T.good : T.dim, AL_R, FT_MAXW);
+}
+static const int GP_X = 253;                                    // data page: the page chip ("1/3") sits right of the mode chips, left of the fuel tag
+static int gridChipW() { return linkMode == 1 ? 311 - GP_X : clampi(311 - labW(fuelTagId(), LB_TILE, FT_MAXW) - 3 - GP_X, 0, 311 - GP_X); }
 static uint8_t logKind = 0;                                     // log page: 0 = CRP volts, 1 = AFR
 static void drawData() {
   topBar(rpmUi); modeChips(DATA_MODES, dataChips(), 0); if (linkMode != 1) fuelTag();
   gridBuild();
-  for (int i = 0; i < gridN; i++) {
-    const DTile& t = gridT[i]; int x = GX[i & 3], y = GY[i >> 2];
+  if (gridPages > 1) { char pg[12]; snprintf(pg, sizeof pg, "%d/%d", gridPg + 1, gridPages); chipS(pg, GP_X, 32, gridChipW(), 20, false, F_US); }
+  int i0 = gridPg * GRID_PG, n = min(gridN - i0, GRID_PG);
+  for (int j = 0; j < n; j++) {
+    const DTile& t = gridT[i0 + j]; int x = GX[j & 3], y = GY[j >> 2];
     tile(x, y, 71, 33);
     lab(t.lab, LB_TILE, x + 6, thai ? y + 14 : y + 11, T.dim, AL_L, 62);
     bool ok; float f = t.src >= D_TRIP ? derivedVal(t.src, ok) : metricVal(t.src, ok); char b[16] = "--"; uint16_t col = T.dim;
-    if (ok) { float v = f * t.mul; fmtv(b, sizeof b, v, t.dec); col = t.mi >= 0 ? valCol(MET[t.mi], v) : hueOf(t.src); }
+    if (ok) { float v = f * t.mul; fmtv(b, sizeof b, v, t.dec); col = t.mi >= 0 ? valCol(MET[t.mi], v) : hueOf(t.src); if (t.src == 0x03 || t.src == 0x51) { pidText(t.src, f, b, sizeof b); col = T.text; } }
     if (t.src == M_AFR && ok && afrEst) txt(F_LS, "~O2", x + 67, thai ? y + 14 : y + 11, T.dim, AL_R);        // an estimate from the O2 voltage
     valueFit(b, t.unit, x + 7, y + 28, col, AL_L, 58);
   }
@@ -2431,6 +2498,7 @@ static void tapData(int x, int y, bool first) {
   if (tabTap(x, y, PG_DATA)) return;
   int m = modeTap(DATA_MODES, dataChips(), x, y);
   if (m == 1) nav(PG_ALL); else if (m == 2 || m == 3) { logKind = (uint8_t)(m - 2); nav(PG_LOG); }
+  else if (gridPages > 1 && hit(x, y, GP_X - 2, 30, 322 - GP_X, 24)) { gridPg = (gridPg + 1) % gridPages; updateWants(); }       // the page chip (and the fuel tag beside it): the next page of tiles
 }
 
 // ---------- data log: CRP volts (diesel) or AFR (petrol) for each 1000 rpm band ----------
@@ -2824,6 +2892,7 @@ static void drawAll() {
     bool ok; float v = getVal(p.id, ok); char b[16];
     if (ok) fmtv(b, sizeof b, v, p.dec); else strcpy(b, "--");
     const char* un = !ok ? "" : (!strcmp(p.unit, "C") ? DEGC : p.unit);
+    if (ok && (p.id == 0x03 || p.id == 0x51)) pidText(p.id, v, b, sizeof b);                      // a code: its name
     txtVU(F_NM, b, F_LS, un, 304, y + 17, ok ? T.text : T.dim, T.dim, AL_R);
     if (r < ALL_ROWS - 1) hl(15, y + 27, 290, T.sep);
   }
