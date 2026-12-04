@@ -6,6 +6,7 @@
 // v1.3.2: faster USB link to the Jet Honda APP: MFB-LINK command BAUD 0x28 (the app asks for 460800 after connecting at 115200; the port goes back to 115200 after 2 s without a frame), app-link task polls every 1 ms.
 // v1.3.3: cars / bikes that list only a few PIDs: vehicle speed is asked only when the car lists it (it starved every other value on CAN and slowed the K-line about 4x),
 //         PIDs the car lists but never answers are tried again ever more rarely (one retry per 12 rounds at most), a missing PID in a combined CAN request no longer shrinks the request.
+// v1.3.4: no lambda from the car: the AFR comes from the narrow band O2 voltage (PID 14, else 15) as an estimate, marked ~O2 on the screens.
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -32,7 +33,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.3.3"
+#define FW_VERSION "v1.3.4"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -208,6 +209,7 @@ static const int NPID = sizeof(PIDS) / sizeof(PIDS[0]);
 static float pv[256];
 static volatile uint32_t dataSeq = 0;                // counts new RPM / speed readings: the screen loop draws a frame at once when it moves
 static bool psup[256]; static uint8_t want[256];     // want: 0 no, 1 background, 2 on screen
+static volatile bool wantsDirty = false;             // the PID list of the car is known (or changed): the screen loop makes the want list again
 static uint32_t page[256];
 static volatile uint8_t linkMode = 0;     // 0 = OBD-II over the CAN / K-line modules (v1.3.0), 1 = Honda K-line table protocol on the UART pins (v1.0.13)
 static volatile int linkState = 0;        // 0 demo, 1 searching for a bus / connecting, 2 connected
@@ -1214,7 +1216,7 @@ void obdTask(void*) {
     if (!linkIsUp()) {
       linkState = 1;
       if (!elmInit()) { linkDown(); if (!reconnectReq && !demoMode) vTaskDelay(300); continue; }            // nothing found yet: the sweep is repeated (ignition off, bus asleep)
-      discoverPids(); detectVehicle(); fails = 0; iter = 0; linkState = 2; lastMil = millis();
+      discoverPids(); detectVehicle(); fails = 0; iter = 0; linkState = 2; lastMil = millis(); wantsDirty = true;
     }
     while (!demoMode && linkIsUp() && fails < 8 && !reconnectReq && linkMode == 0) {
       if (req == 1) { req = 0; doReadCodes(); }
@@ -1759,13 +1761,32 @@ static float crpMPa(bool& ok) {                       // common-rail pressure fr
   else { k = getVal(0x23, o); if (!o && crpSrc == 0) k = getVal(0x59, o); }
   ok = o; return k / 1000.0f * crpTrim / 100.0f;
 }
+static bool afrEst = false;                                         // the AFR on screen is an estimate from the narrow band O2 voltage (marked ~O2)
+static float afrO2f = 0; static uint32_t afrO2t = 0;
+static float afrFromVolt(float v) {                                 // narrow band sensor: lean about 0.1 V, 14.7 at about 0.45 V, rich 0.8 V and over - an indication around stoichiometric, not a measurement
+  if (v <= 0.10f) return 16.0f;
+  if (v <= 0.45f) return 16.0f - 1.3f * (v - 0.10f) / 0.35f;
+  if (v <= 0.80f) return 14.7f - 1.5f * (v - 0.45f) / 0.35f;
+  return 13.2f - 0.2f * fminf(v - 0.80f, 0.10f) / 0.10f;
+}
+static bool afrFromO2(float& out) {                                 // O2 B1S1 voltage (PID 14), else B1S2 (PID 15: a car with one sensor may report it there); smoothed over the new readings, not over the screen frames
+  bool orp; float rpm = getVal(0x0C, orp); if (!orp || rpm < 300) return false;         // engine off: the sensor is cold, its voltage means nothing
+  bool ov; float v = getVal(0x14, ov); uint32_t t = snapOn ? pageS[0x14] : page[0x14];
+  if (!ov) { v = getVal(0x15, ov); t = snapOn ? pageS[0x15] : page[0x15]; }
+  if (!ov || v > 1.3f) return false;
+  float a = afrFromVolt(v);
+  if (afrO2f <= 0 || t - afrO2t > 3000u) afrO2f = a; else if (t != afrO2t) afrO2f += 0.10f * (a - afrO2f);
+  afrO2t = t; out = afrO2f; return true;
+}
 static float metricVal(int src, bool& ok) {
   if (src < 256) return getVal((uint8_t)src, ok);
   bool o1, o2;
   switch (src) {
     case M_AFR: case M_LAMBDA: {
       float l = getVal(0x24, o1); if (!o1 || l < 0.4f) l = getVal(0x44, o1);
-      ok = o1 && l > 0.4f; return src == M_AFR ? l * 14.7f : l;
+      ok = o1 && l > 0.4f;
+      if (src == M_AFR) { afrEst = false; if (!ok) { float a; if (afrFromO2(a)) { afrEst = true; ok = true; return a; } } }       // the car gives no lambda: the O2 voltage is the next best thing
+      return src == M_AFR ? l * 14.7f : l;
     }
     case M_BOOST: { float m = getVal(0x0B, o1), b = getVal(0x33, o2); ok = o1; return m - (o2 ? b : 101.0f); }
     case M_FUELRATE: { bool est; float f = fuelRate(ok, est); return f; }
@@ -1796,14 +1817,16 @@ static const Met MET[] = {
 static const int NMET = sizeof(MET) / sizeof(MET[0]);
 enum { MI_COOL = 0, MI_OIL, MI_INTAKE, MI_BATT, MI_AFR, MI_LOAD, MI_THR, MI_MAP, MI_BOOST, MI_MAF, MI_TIMING, MI_STFT, MI_LTFT, MI_FUEL, MI_RPM, MI_SPEED,
        MI_EGT, MI_AMB, MI_RAIL, MI_PEDAL, MI_TORQ, MI_FRATE, MI_HV, MI_CAT, MI_BARO, MI_LAMBDA, MI_RUNT, MI_CRP, MI_INJ };
-static bool metSupported(int i) {
-  int s = MET[i].src;
+static bool srcSupported(int s) {                                // does the car give this reading? (a PID it lists, or the readings worked out from them)
+  if (s >= D_TRIP) return true;                                  // trip / peaks of this drive: always there
   if (s == M_CRP) return crpHave();
-  if (s == M_AFR || s == M_LAMBDA) return psup[0x24] || psup[0x44];
+  if (s == M_AFR) return psup[0x24] || psup[0x44] || psup[0x14] || psup[0x15];      // lambda, or the narrow band O2 voltage (an estimate)
+  if (s == M_LAMBDA) return psup[0x24] || psup[0x44];
   if (s == M_BOOST) return psup[0x0B];
   if (s == M_FUELRATE) return psup[0x5E] || psup[0x10] || (psup[0x0B] && psup[0x0C]);
-  return psup[s];
+  return s < 256 ? psup[s] : false;
 }
+static bool metSupported(int i) { return srcSupported(MET[i].src); }
 static bool slotsCustom = false;
 static bool inSlots(int m, int except) { for (int i = 0; i < 6; i++) if (i != except && slots[i] == m) return true; return false; }
 static int nextMetric(int cur, int slot) {
@@ -1856,6 +1879,23 @@ static void dtileOf(int i, DTile& t) {                           // tile i of th
   if (!vehDiesel() && i == 1) { t = DT_CMD; return; }
   if (!vehDiesel() && i == 4) { t = DT_O2B; return; }
   const Met& M = MET[m]; t.lab = M.lab; t.unit = M.unit; t.dec = M.dec; t.src = M.src; t.mul = M.mul; t.bmin = M.bmin; t.bmax = M.bmax; t.mi = (int8_t)m;
+}
+
+static DTile gridT[16]; static int gridN = 0;                    // the tiles on the data page (main)
+static void gridBuild() {                                        // linked to a car: only the readings the car gives, in the usual order, then other readings it has (coolant, battery, RPM ...) until the page is full. Not linked / DEMO: the usual 16
+  bool filter = !demoMode && linkState == 2;
+  gridN = 0;
+  if (filter) {
+    for (int i = 0; i < 16; i++) { DTile t; dtileOf(i, t); if (srcSupported(t.src)) gridT[gridN++] = t; }
+    for (int m = 0; m < NMET && gridN < 16; m++) {
+      if (!metSupported(m)) continue;
+      bool dup = false; for (int k = 0; k < gridN; k++) if (gridT[k].src == MET[m].src) dup = true;
+      if (dup) continue;
+      const Met& M = MET[m]; DTile t; t.lab = M.lab; t.unit = M.unit; t.dec = M.dec; t.src = M.src; t.mul = M.mul; t.bmin = M.bmin; t.bmax = M.bmax; t.mi = (int8_t)m;
+      gridT[gridN++] = t;
+    }
+  }
+  if (gridN == 0) for (int i = 0; i < 16; i++) dtileOf(i, gridT[gridN++]);          // nothing known yet: the usual page
 }
 
 
@@ -2010,7 +2050,7 @@ static void markWant(int pid, int tier) { if (pid > 0 && pid < 256 && want[pid] 
 static void markSrc(int s, int tier) {
   if (s < 256) { markWant(s, tier); return; }
   switch (s) {
-    case M_AFR: case M_LAMBDA: markWant(0x24, tier); markWant(0x44, tier); break;
+    case M_AFR: case M_LAMBDA: markWant(0x24, tier); markWant(0x44, tier); if (s == M_AFR) { markWant(0x14, tier); if (!psup[0x14]) markWant(0x15, tier); } break;
     case M_BOOST: markWant(0x0B, tier); markWant(0x33, tier); break;
     case M_CRP: if (crpSrc != 2) markWant(0x23, tier); if (crpSrc != 1) markWant(0x59, tier); break;
     case M_FUELRATE: markWant(0x5E, tier); markWant(0x10, tier); markWant(0x0B, tier); markWant(0x0F, tier); markWant(0x62, tier); markWant(0x63, tier); break;
@@ -2025,8 +2065,9 @@ static void updateWants() {
   markSrc(M_CRP, 1);                                   // rail pressure: asked slowly in the background so the CRP log keeps filling
   markWant(0x0C, 2); markWant(0x0D, 2);
   markWant(0x5E, 2); markWant(0x10, 2); markWant(0x24, 2); markWant(0x44, 2);      // fuel rate / air flow / lambda feed the trip and consumption figures all the time
+  if (!psup[0x24] && !psup[0x44]) { markWant(0x14, 2); if (!psup[0x14]) markWant(0x15, 2); }      // no lambda from the car: the AFR is estimated from the O2 voltage, which then is read all the time
   if (scr == PG_DASH) { for (int i = 0; i < 6; i++) markSrc(MET[slots[i]].src, 2); markWant(0x11, 2); if (dashMain == 1) markSrc(M_CRP, 2); }      // (the throttle bar under the dial; CRP volts only when they are in the centre)
-  else if (scr == PG_DATA) { for (int i = 0; i < 16; i++) { DTile t; dtileOf(i, t); markSrc(t.src, 2); } }
+  else if (scr == PG_DATA) { gridBuild(); for (int i = 0; i < gridN; i++) markSrc(gridT[i].src, 2); }
   else if (scr == PG_ALL) {
     for (int i = 0; i < NPID; i++) markWant(PIDS[i].id, 1);
     for (int r = 0; r < ALL_ROWS; r++) { int k = allPg * ALL_ROWS + r; if (k < allN) markWant(PIDS[allIdx[k]].id, 2); }      // the rows that are on screen
@@ -2172,6 +2213,7 @@ static void dtile(int i) {
   lab(m.lab, LB_TILE, x + 8, thai ? y + 15 : y + 12, T.dim, AL_L, 68);
   bool ok; float f = metricVal(m.src, ok); char b[16] = "--"; uint16_t col = T.dim;
   if (ok) { float v = f * m.mul; fmtv(b, sizeof b, v, m.dec); col = valCol(m, v); }
+  if (m.src == M_AFR && ok && afrEst) txt(F_LS, "~O2", x + 77, thai ? y + 15 : y + 12, T.dim, AL_R);        // an estimate from the O2 voltage
   valueFit(b, m.unit, x + 8, y + 30, col, AL_L, 67);
 }
 static const int RCX = 160, RCY = 97, RR = 53;
@@ -2227,7 +2269,7 @@ static void drawDash() {
   char ct[12]; const char* cu; float cf; StrId cl;
   dashOf(dashMain, ct, sizeof ct, cu, cf, cl);                                      // centre value
   if (dashMain == 0) { txt(F_NXL, ct, RCX, 115, T.text, AL_C); txt(F_LS, "km/h", RCX, 131, T.dim, AL_C); }
-  else { txt(F_NXM, ct, RCX, 111, T.accL, AL_C); txt(F_LS, dashMain == 1 ? (linkMode == 1 ? "trip km" : "CRP volts") : "AFR", RCX, 131, T.dim, AL_C); }
+  else { txt(F_NXM, ct, RCX, 111, T.accL, AL_C); txt(F_LS, dashMain == 1 ? (linkMode == 1 ? "trip km" : "CRP volts") : (afrEst ? "AFR ~O2" : "AFR"), RCX, 131, T.dim, AL_C); }
   tile(9, 168, 302, 29);                                                            // Throttle: label, value in %, bar (the same strip as under the dial on the app)
   bool tok; float tp = metricVal(0x11, tok); char tb[12]; if (tok) fmtv(tb, sizeof tb, clampf(tp, 0, 100), 1); else strcpy(tb, "--");
   int lw = labW(S_THR, LB_TILE), vx = max(67, 18 + lw + 8);
@@ -2268,12 +2310,14 @@ static void fuelTag() {                                         // Petrol / Dies
 static uint8_t logKind = 0;                                     // log page: 0 = CRP volts, 1 = AFR
 static void drawData() {
   topBar(rpmUi); modeChips(DATA_MODES, dataChips(), 0); if (linkMode != 1) fuelTag();
-  for (int i = 0; i < 16; i++) {
-    DTile t; dtileOf(i, t); int x = GX[i & 3], y = GY[i >> 2];
+  gridBuild();
+  for (int i = 0; i < gridN; i++) {
+    const DTile& t = gridT[i]; int x = GX[i & 3], y = GY[i >> 2];
     tile(x, y, 71, 33);
     lab(t.lab, LB_TILE, x + 6, thai ? y + 14 : y + 11, T.dim, AL_L, 62);
     bool ok; float f = t.src >= D_TRIP ? derivedVal(t.src, ok) : metricVal(t.src, ok); char b[16] = "--"; uint16_t col = T.dim;
     if (ok) { float v = f * t.mul; fmtv(b, sizeof b, v, t.dec); col = t.mi >= 0 ? valCol(MET[t.mi], v) : hueOf(t.src); }
+    if (t.src == M_AFR && ok && afrEst) txt(F_LS, "~O2", x + 67, thai ? y + 14 : y + 11, T.dim, AL_R);        // an estimate from the O2 voltage
     valueFit(b, t.unit, x + 7, y + 28, col, AL_L, 58);
   }
   tabBar(1);
@@ -4289,6 +4333,7 @@ static void renderFrame() {
 #ifndef UPD_BUILD
   rpmUi = rpmFollow();
   if (scr == PG_ALL) { int oN = allN, oP = allPg; allBuild(); if (allN != oN || allPg != oP) updateWants(); }
+  if (wantsDirty) { wantsDirty = false; updateWants(); }
 #endif
   for (int b = 0; b < NBAND; b++) {
     bandY0 = b * BAND_H; bandY1 = bandY0 + BAND_H;
