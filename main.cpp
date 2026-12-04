@@ -7,6 +7,7 @@
 // v1.3.3: cars / bikes that list only a few PIDs: vehicle speed is asked only when the car lists it (it starved every other value on CAN and slowed the K-line about 4x),
 //         PIDs the car lists but never answers are tried again ever more rarely (one retry per 12 rounds at most), a missing PID in a combined CAN request no longer shrinks the request.
 // v1.3.4: no lambda from the car: the AFR comes from the narrow band O2 voltage (PID 14, else 15) as an estimate, marked ~O2 on the screens.
+// v1.3.5: the petrol AFR log opens on a zoom view: a small map of the whole table and a lens of 5 x 5 cells with the average AFR written in big figures (follows the car, tap to pick); the chip next to REC switches to the whole map.
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
 // demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
@@ -33,7 +34,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.3.4"
+#define FW_VERSION "v1.3.5"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -2370,7 +2371,14 @@ static void logStep() {
 
 // ---- petrol AFR LOG page: the app's heat map ----
 static const int AF_GX = 43, AF_CW = 20, AF_GY = 82, AF_RP = 5;                                                       // grid origin and cell pitch (a cell is 19 x 4 px with 1 px between)
-static int8_t afrSelR = -1, afrSelC = -1; static uint32_t afrSelAt = 0;                                                // a cell picked by a tap or a drag: its numbers show for 5 s
+static int8_t afrSelR = -1, afrSelC = -1; static uint32_t afrSelAt = 0;                                                // a cell picked by a tap or a drag: its numbers show for 5 s (15 s on the zoom view)
+static bool afrZoom = true;                                                                                            // the log page opens on the zoom view (numbers); the chip next to REC switches to the whole map and back
+static uint32_t afrSelMs() { return afrZoom ? 15000u : 5000u; }
+// zoom view: a small map of the whole table (to see where you are and to pick a place) and a lens of AZ_R rpm rows x AZ_C throttle columns with the average AFR written in every cell
+static const int AZ_R = 5, AZ_C = 5;
+static const int AZ_MX = 33, AZ_MW = 6, AZ_MY = 82, AZ_MH = 5;                                                         // small map: x origin, column pitch, y origin, row pitch (a cell is 5 x 4 px)
+static const int AZ_LX = 151, AZ_LW = 31, AZ_LY = 86, AZ_LH = 17;                                                      // lens: x origin, column pitch, y origin, row pitch (a cell is 30 x 16 px)
+static int8_t afrWr = 0, afrWc = 0;                                                                                    // the lens: first rpm row and first throttle column shown
 static const float AF_ST[8][4] = {{10.5f, 210, 40, 60}, {11.5f, 225, 70, 55}, {12.8f, 215, 150, 40}, {14.0f, 70, 190, 110}, {14.7f, 40, 175, 120}, {15.6f, 40, 130, 200}, {16.5f, 70, 90, 220}, {18.0f, 110, 70, 210}};
 static void afrRgb(float v, int* o) {                            // the app's colour scale: rich (red) ... 14.7 (green) ... lean (violet)
   if (v <= AF_ST[0][0]) { for (int j = 0; j < 3; j++) o[j] = (int)AF_ST[0][j + 1]; return; }
@@ -2392,12 +2400,18 @@ static void afrRowLab(char* b, size_t n, int v) {                // 800, 1.4K, 4
   if (v < 1000) snprintf(b, n, "%d", v); else if (v % 1000 == 0) snprintf(b, n, "%dK", v / 1000);
   else if (v % 100 == 0) snprintf(b, n, "%d.%dK", v / 1000, (v % 1000) / 100); else snprintf(b, n, "%d.%02dK", v / 1000, (v % 1000) / 10);
 }
+static void afrChips() {                                         // the two switches on the top line: the view (zoom / whole map) and REC
+  rr(205, 58, 47, 13, 6, T.dark, T.line); txt(F_LS, afrZoom ? "MAP" : "ZOOM", 228, 67, T.text, AL_C);
+  bool on = afrRec; rr(256, 58, 47, 13, 6, on ? T.panel : T.dark, on ? T.hot : T.line);
+  if (on) disc(264, 64, 2.6f, T.hot); else { disc(264, 64, 2.6f, T.dim); disc(264, 64, 1.2f, T.dark); }
+  txt(F_LS, "REC", 271, 67, on ? T.text : T.dim);
+}
 static void afrMap(bool rok, float rpm) {
   afrAxes(); tile(9, 56, 302, 141);
   const uint16_t MAG = C(255, 63, 210), WHT = 0xFFFF;
   bool ot, oa; float tps = getVal(0x11, ot), afr = metricVal(M_AFR, oa); bool live = rok && rpm >= 400 && ot;
   float fr_ = live ? axPos(amYs, AMR, rpm) : 0, fc_ = live ? axPos(AXS, AMC, tps) : 0; int lr = live ? (int)(fr_ + 0.5f) : -1, lc = live ? (int)(fc_ + 0.5f) : -1;
-  bool sel = afrSelR >= 0 && (uint32_t)(millis() - afrSelAt) < 5000; char b[56], u[12], v1[12], v2[12], v3[12];
+  bool sel = afrSelR >= 0 && (uint32_t)(millis() - afrSelAt) < afrSelMs(); char b[56], u[12], v1[12], v2[12], v3[12];
   // the line on top: the cell picked by a tap, or the live position; and the REC switch
   if (sel) {
     uint32_t n = amN[afrSelR][afrSelC]; afrRowLab(u, sizeof u, amYs[afrSelR]); int l = snprintf(b, sizeof b, "%s  %d%%  ", u, AXS[afrSelC]);
@@ -2408,11 +2422,9 @@ static void afrMap(bool rok, float rpm) {
     char t[12]; if (rok) fmtThou(t, sizeof t, (int)rpm); else strcpy(t, "--");
     char w[8]; if (ot) snprintf(w, sizeof w, "%d%%", (int)lroundf(tps)); else strcpy(w, "--");
     snprintf(b, sizeof b, "%s rpm  TPS %s", t, w); txt(F_US, b, 18, 68, T.text);
-    if (live && oa) { fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, "AFR %s", v1); txt(F_US, b, 250, 68, afr >= 14.2f && afr <= 15.2f ? T.good : T.text, AL_R); }
+    if (live && oa) { fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, "AFR %s", v1); txt(F_US, b, 200, 68, afr >= 14.2f && afr <= 15.2f ? T.good : T.text, AL_R); }
   }
-  { bool on = afrRec; rr(256, 58, 47, 13, 6, on ? T.panel : T.dark, on ? T.hot : T.line);
-    if (on) disc(264, 64, 2.6f, T.hot); else { disc(264, 64, 2.6f, T.dim); disc(264, 64, 1.2f, T.dark); }
-    txt(F_LS, "REC", 271, 67, on ? T.text : T.dim); }
+  afrChips();
   // the column heads (throttle %), the live one in magenta
   for (int c = 0; c < AMC; c++) { snprintf(b, sizeof b, "%d", AXS[c]); txt(F_LS, b, AF_GX + c * AF_CW + 9, 79, c == lc ? MAG : T.dim, AL_C); }
   // the grid
@@ -2440,11 +2452,74 @@ static void afrMap(bool rok, float rpm) {
   static const float LV[3] = {11.5f, 14.7f, 16.5f};
   for (int i = 0; i < 3; i++) { fmtv(b, sizeof b, LV[i], 1); txt(F_LS, b, AF_GX + (int)lroundf((LV[i] - 10.5f) / 7.5f * (bw - 1)), 196, T.dim, AL_C); }
 }
+static int afrKeep(int w, int cell, int span, int total) {       // the first row / column of the lens that keeps `cell` inside it with one cell to spare (the lens only moves when it has to)
+  if (cell < w + 1) w = cell - 1;
+  if (cell > w + span - 2) w = cell - (span - 2);
+  return w < 0 ? 0 : w > total - span ? total - span : w;
+}
+static uint16_t afrInk(uint16_t c) {                             // the figures on a cell: dark on the bright (orange / green) cells, white on the deep ones
+  int r = ((c >> 11) & 31) * 255 / 31, g = ((c >> 5) & 63) * 255 / 63, b = (c & 31) * 255 / 31;
+  return (r * 30 + g * 59 + b * 11) / 100 > 120 ? C(10, 16, 28) : (uint16_t)0xFFFF;
+}
+static void afrLens(bool rok, float rpm) {                       // the zoom view: small map on the left, the lens with the numbers on the right
+  afrAxes(); tile(9, 56, 302, 141);
+  const uint16_t MAG = C(255, 63, 210), WHT = 0xFFFF;
+  bool ot, oa; float tps = getVal(0x11, ot), afr = metricVal(M_AFR, oa); bool live = rok && rpm >= 400 && ot;
+  float fr_ = live ? axPos(amYs, AMR, rpm) : 0, fc_ = live ? axPos(AXS, AMC, tps) : 0; int lr = live ? (int)(fr_ + 0.5f) : -1, lc = live ? (int)(fc_ + 0.5f) : -1;
+  bool sel = afrSelR >= 0 && (uint32_t)(millis() - afrSelAt) < afrSelMs(); char b[56], u[12], v1[12], v2[12], v3[12];
+  if (!sel && live) { afrWr = (int8_t)afrKeep(afrWr, lr, AZ_R, AMR); afrWc = (int8_t)afrKeep(afrWc, lc, AZ_C, AMC); }       // the lens follows the car (a picked cell holds it still)
+  // the top line: where the car is, and the switches
+  { char t[12]; if (rok) fmtThou(t, sizeof t, (int)rpm); else strcpy(t, "--");
+    char w[8]; if (ot) snprintf(w, sizeof w, "%d%%", (int)lroundf(tps)); else strcpy(w, "--");
+    snprintf(b, sizeof b, "%s rpm  TPS %s", t, w); txt(F_UM, b, 18, 68, T.text);
+    if (live && oa) { int x = 18 + textW(F_UM, b) + 10; fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, "AFR %s", v1); txt(F_UM, b, x, 68, afr >= 14.2f && afr <= 15.2f ? T.good : T.text);
+      if (afrEst) txt(F_LS, "~O2", x + textW(F_UM, b) + 3, 68, T.dim); } }
+  afrChips();
+  // the small map of the whole table, the lens marked on it, the live position as a dot
+  txt(F_LS, "0", AZ_MX, 80, T.dim); txt(F_LS, "100%", AZ_MX + AMC * AZ_MW - 1, 80, T.dim, AL_R);
+  for (int r = 0; r < AMR; r++) {
+    int y = AZ_MY + r * AZ_MH; if (y + AZ_MH - 1 <= bandY0 || y >= bandY1) continue;
+    for (int c = 0; c < AMC; c++) fr(AZ_MX + c * AZ_MW, y, AZ_MW - 1, AZ_MH - 1, afrCellCol(r, c));
+  }
+  for (int r = 0; r < AMR; r++) if (r == 0 || r == 5 || r == 10 || r == 15 || r == AMR - 1) { afrRowLab(u, sizeof u, amYs[r]); txt(F_LS, u, AZ_MX - 3, AZ_MY + r * AZ_MH + 5, r >= afrWr && r < afrWr + AZ_R ? T.text : T.dim, AL_R); }
+  { int x = AZ_MX + afrWc * AZ_MW - 1, y = AZ_MY + afrWr * AZ_MH - 1, w = AZ_C * AZ_MW + 1, h = AZ_R * AZ_MH + 1;      // the lens: a white frame
+    fr(x, y, w, 1, WHT); fr(x, y + h - 1, w, 1, WHT); fr(x, y, 1, h, WHT); fr(x + w - 1, y, 1, h, WHT); }
+  if (live) disc(AZ_MX + fc_ * AZ_MW + 2.0f, AZ_MY + fr_ * AZ_MH + 1.5f, 1.8f, MAG);
+  if (sel) { int x = AZ_MX + afrSelC * AZ_MW, y = AZ_MY + afrSelR * AZ_MH; fr(x - 1, y - 1, AZ_MW + 1, 1, T.accL); fr(x - 1, y + AZ_MH - 1, AZ_MW + 1, 1, T.accL); fr(x - 1, y - 1, 1, AZ_MH + 1, T.accL); fr(x + AZ_MW - 1, y - 1, 1, AZ_MH + 1, T.accL); }
+  const int bw = AMC * AZ_MW - 1;                                // the scale under the small map: rich (red) ... 14.7 ... lean (violet)
+  if (bandY1 > 184 && bandY0 < 187) for (int i = 0; i < bw; i++) { int a[3]; afrRgb(10.5f + i / (float)(bw - 1) * 7.5f, a); fr(AZ_MX + i, 184, 1, 3, C((uint8_t)a[0], (uint8_t)a[1], (uint8_t)a[2])); }
+  static const float LV[3] = {11.5f, 14.7f, 16.5f};
+  for (int i = 0; i < 3; i++) { fmtv(b, sizeof b, LV[i], 1); txt(F_LS, b, AZ_MX + (int)lroundf((LV[i] - 10.5f) / 7.5f * (bw - 1)), 196, T.dim, AL_C); }
+  // the lens: throttle % on top, rpm on the left, the average AFR in every cell (empty = nothing logged yet)
+  for (int j = 0; j < AZ_C; j++) { int c = afrWc + j; snprintf(b, sizeof b, "%d", AXS[c]); txt(F_US, b, AZ_LX + j * AZ_LW + (AZ_LW - 1) / 2, 83, c == lc ? MAG : T.dim, AL_C); }
+  for (int i = 0; i < AZ_R; i++) {
+    int r = afrWr + i, y = AZ_LY + i * AZ_LH; if (y + AZ_LH - 1 <= bandY0 || y - 2 >= bandY1) continue;
+    afrRowLab(u, sizeof u, amYs[r]); txt(F_US, u, AZ_LX - 4, y + 12, r == lr ? MAG : T.dim, AL_R);
+    for (int j = 0; j < AZ_C; j++) {
+      int c = afrWc + j, x = AZ_LX + j * AZ_LW; uint16_t col = afrCellCol(r, c); fr(x, y, AZ_LW - 1, AZ_LH - 1, col);
+      uint32_t n = amN[r][c]; if (n) { fmtv(b, sizeof b, amSum[r][c] / n, 1); txt(F_NM, b, x + (AZ_LW - 1) / 2, y + 14, afrInk(col), AL_C); }
+    }
+  }
+  if (lr >= afrWr && lr < afrWr + AZ_R && lc >= afrWc && lc < afrWc + AZ_C) {                // the live cell: a white frame (the lens keeps it in view)
+    int x = AZ_LX + (lc - afrWc) * AZ_LW, y = AZ_LY + (lr - afrWr) * AZ_LH;
+    fr(x - 1, y - 1, AZ_LW + 1, 1, WHT); fr(x - 1, y + AZ_LH - 1, AZ_LW + 1, 1, WHT); fr(x - 1, y - 1, 1, AZ_LH + 1, WHT); fr(x + AZ_LW - 1, y - 1, 1, AZ_LH + 1, WHT); }
+  if (sel && afrSelR >= afrWr && afrSelR < afrWr + AZ_R && afrSelC >= afrWc && afrSelC < afrWc + AZ_C) {           // the picked cell: a thick frame in the accent colour
+    int x = AZ_LX + (afrSelC - afrWc) * AZ_LW, y = AZ_LY + (afrSelR - afrWr) * AZ_LH;
+    for (int t = 1; t <= 2; t++) { fr(x - t, y - t, AZ_LW + 2 * t - 1, 1, T.accL); fr(x - t, y + AZ_LH - 1 + t - 1, AZ_LW + 2 * t - 1, 1, T.accL); fr(x - t, y - t, 1, AZ_LH + 2 * t - 1, T.accL); fr(x + AZ_LW - 1 + t - 1, y - t, 1, AZ_LH + 2 * t - 1, T.accL); } }
+  // under the lens: the numbers of the picked cell, else of the live one
+  int dr = sel ? afrSelR : lr, dc = sel ? afrSelC : lc;
+  if (dr >= 0) {
+    uint32_t n = amN[dr][dc]; afrRowLab(u, sizeof u, amYs[dr]); int l = snprintf(b, sizeof b, "%s  %d%%", u, AXS[dc]);
+    if (n) { fmtv(v1, sizeof v1, amSum[dr][dc] / n, 2); snprintf(b + l, sizeof b - l, "  AFR %s", v1); } else snprintf(b + l, sizeof b - l, "  --");
+    txt(F_UM, b, AZ_LX - 21, 183, sel ? T.accL : T.text);
+    if (n) { fmtv(v2, sizeof v2, amMn[dr][dc] / 100.0f, 1); fmtv(v3, sizeof v3, amMx[dr][dc] / 100.0f, 1); snprintf(b, sizeof b, "min %s  max %s  x%lu", v2, v3, (unsigned long)n); txt(F_UM, b, AZ_LX - 21, 194, T.dim); }
+  } else txt(F_UM, "tap the map or a cell", AZ_LX - 21, 189, T.dim);
+}
 static void drawLog() {
   bool dsl = vehDiesel(); int k = logKind; const LogBin* L = logB[k]; int rows = dsl && !vehBike() ? 6 : 8, dec = k == 0 ? 2 : 1; bool ok; float rpm = getVal(0x0C, ok);
   int cur = ok && rpm >= 400 ? logBin(rpm) : -1;
   topBar(ok ? rpm : 0); modeChips(DATA_MODES, 4, 2 + k); chipId(S_RESET, 255, 32, 56, 20, false);
-  if (k == 1 && !dsl) { afrMap(ok, rpm); tabBar(1); return; }        // petrol AFR: map of throttle rows x rpm columns; diesel AFR and every CRP log: table per rpm row
+  if (k == 1 && !dsl) { if (afrZoom) afrLens(ok, rpm); else afrMap(ok, rpm); tabBar(1); return; }        // petrol AFR: map of throttle rows x rpm columns; diesel AFR and every CRP log: table per rpm row
   tile(9, 56, 302, 141);
   lab(S_RPM, LB_TILE, 18, tby(68), T.dim); lab(S_AVG, LB_TILE, 138, tby(68), T.dim, AL_R); lab(S_LOGMIN, LB_TILE, 200, tby(68), T.dim, AL_R); lab(S_GMAX, LB_TILE, 262, tby(68), T.dim, AL_R);
   hl(15, 73, 290, T.sep);
@@ -2465,10 +2540,20 @@ static void drawLog() {
 static void tapLog(int x, int y, bool first) {
   bool amap = logKind == 1 && !vehDiesel();
   if (!first && !amap) return;
-  if (amap && hit(x, y, AF_GX - 2, AF_GY - 2, AMC * AF_CW + 3, AMR * AF_RP + 3)) {          // a tap or a drag on the map picks a cell (its numbers show on top for a few seconds)
+  if (amap && afrZoom) {
+    if (hit(x, y, AZ_MX - 2, AZ_MY - 2, AMC * AZ_MW + 3, AMR * AZ_MH + 3)) {                // the small map: a tap or a drag picks a cell and the lens moves there
+      int r = constrain((y - AZ_MY) / AZ_MH, 0, AMR - 1), c = constrain((x - AZ_MX) / AZ_MW, 0, AMC - 1);
+      afrSelR = (int8_t)r; afrSelC = (int8_t)c; afrSelAt = millis();
+      afrWr = (int8_t)constrain(r - AZ_R / 2, 0, AMR - AZ_R); afrWc = (int8_t)constrain(c - AZ_C / 2, 0, AMC - AZ_C); return;
+    }
+    if (hit(x, y, AZ_LX - 1, AZ_LY - 1, AZ_C * AZ_LW + 1, AZ_R * AZ_LH + 1)) {              // a cell of the lens: its numbers show under the lens
+      afrSelR = (int8_t)constrain(afrWr + (y - AZ_LY) / AZ_LH, 0, AMR - 1); afrSelC = (int8_t)constrain(afrWc + (x - AZ_LX) / AZ_LW, 0, AMC - 1); afrSelAt = millis(); return;
+    }
+  } else if (amap && hit(x, y, AF_GX - 2, AF_GY - 2, AMC * AF_CW + 3, AMR * AF_RP + 3)) {  // a tap or a drag on the whole map picks a cell (its numbers show on top for a few seconds)
     afrSelR = (int8_t)constrain((y - AF_GY) / AF_RP, 0, AMR - 1); afrSelC = (int8_t)constrain((x - AF_GX) / AF_CW, 0, AMC - 1); afrSelAt = millis(); return;
   }
   if (!first) return;
+  if (amap && hit(x, y, 201, 54, 50, 19)) { afrZoom = !afrZoom; return; }                   // zoom view <-> whole map
   if (amap && hit(x, y, 252, 54, 56, 19)) { afrRec = !afrRec; saveSoon(); return; }         // REC on / off (the map only; the rpm tables keep logging)
   if (tabTap(x, y, PG_LOG)) return;
   int m = modeTap(DATA_MODES, 4, x, y);
