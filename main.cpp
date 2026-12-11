@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.4.6: the gauge learns which PIDs the ECU really answers (not only the ones it lists) in the background, remembers them per car (VIN) and shows them at once next time.
 // v1.4.5: CRP (rail pressure) is shown in volts everywhere (Grid, ALL PIDS, dash tile); the CRP page keeps MPa as a reference.
 // v1.4.4: PIDs an ECU answers without listing them (battery volts 42, rail pressure 23 / 59 on a diesel) are found by asking once; the support list is read past an early "no more" bit.
 // v1.4.3: a car picked as CAN-only (Isuzu D-MAX 1.9 / MU-X 1.9) is searched on CAN only: the K-line start-up pulses are never sent on its OBD-II plug.
@@ -46,7 +47,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.5"
+#define FW_VERSION "v1.4.6"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -278,6 +279,7 @@ static uint8_t canPinSel = 0;                        // 0: the CAN module sits o
 static int canTxPin() { return canPinSel ? KL_TX : CAN_TX; }
 static int canRxPin() { return canPinSel ? KL_RX : CAN_RX; }
 static volatile bool reconnectReq = false;           // Setup changed the bus / protocol / demo: the link is made again
+static bool lReq = false;                            // v1.4.6: a background learning request is on the bus (its silence says nothing about the link: no fast-timing / direct-request bookkeeping)
 static void klOpen(); static void klClose();
 static uint8_t pidLen(uint8_t id);
 static inline int wh(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
@@ -394,7 +396,7 @@ static int canExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, St
     wLastRx = millis(); wRtt = (uint16_t)((wLastRx - tSent) * 10);
     if (!canEcu && best) { canEcu = best; wEcuId = best; }
     if (phys) canPhysMiss = 0;
-  } else if (phys && ++canPhysMiss >= 3) { canPhys = false; }     // the engine ECU does not take direct requests: all ECUs are asked from now on
+  } else if (phys && !lReq && ++canPhysMiss >= 3) { canPhys = false; }     // the engine ECU does not take direct requests: all ECUs are asked from now on
   return nm;
 }
 
@@ -462,7 +464,8 @@ static int kExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, Stri
     if (nm > 0 && (uint32_t)(now - tLast) >= 90) break;
     if (!got) vTaskDelay(1);
   }
-  kNote(nm > 0); kGarbled = nm == 0 && garbled;
+  if (nm || !lReq) kNote(nm > 0);                                                                   // a PID the ECU does not have (learning) must not stretch the pause between requests
+  kGarbled = nm == 0 && garbled;
   if (nm) { kLast = wLastRx = millis(); wRtt = (uint16_t)((kLast - tSent) * 10); wEcuId = kEcuAddr; } else kLast = millis();
   return nm;
 }
@@ -701,6 +704,7 @@ static bool wTryK(int p) {                   // 5 = ISO 14230-4 fast start; 4 / 
 }
 static void canWatchStop() { if (canWatching) canStop(); }
 static uint8_t sweepNo = 0, kSweep = 0;                  // 0 = the first sweep since the link was lost / asked for: the bus that worked last time goes first
+static uint32_t kTryAt = 0, kSearchAt = 0;              // v1.4.6: last K-line start of an automatic search / start of the present search (a car that linked on CAN before gets no K-line pulse while CAN frames fly)
 static bool elmInit() {                      // brings a bus up: the forced one, the one that worked last time, then CAN (only where frames are flying), then the K-line
   linkDown(); protoNum = 0;
   bool ok = false;
@@ -708,6 +712,7 @@ static bool elmInit() {                      // brings a bus up: the forced one,
     if (!abortWait()) { int p = userProto; ok = p >= 6 ? (canListen(p == 8 || p == 9) && wTryCan(p)) : wTryK(p); }
   } else {
     int lp = lastProto; bool seen = false;
+    if (sweepNo == 0) kSearchAt = millis();
     if (sweepNo++ == 0 && lp >= 3 && lp <= 9 && !(canOnlyCar() && lp < 6) && !abortWait()) ok = lp >= 6 ? (canListen(lp == 8 || lp == 9) && wTryCan(lp)) : wTryK(lp);
     for (int round = 0; round < 3 && !ok && !abortWait(); round++) {
       kWoke = false; bool s250first = lp == 8 || lp == 9;
@@ -720,7 +725,12 @@ static bool elmInit() {                      // brings a bus up: the forced one,
       }
       if (ok || abortWait()) break;
       if (canOnlyCar()) break;                                                                 // CAN-only car: not found yet (ignition off / CAN module not wired): report it, the caller waits and sweeps CAN again, the K-line stays untouched
-      if (seen && (kSweep++ % 3) != 2) break;                                                 // frames fly but the engine ECU is not answering (ignition off?): the K-line (a long search) only every 3rd sweep, so a waking ECU is found fast
+      if (lp >= 6) {                                                                           // v1.4.6: the car linked on CAN last time: while CAN frames fly the K-line stays quiet (after 3 minutes of searching one start per 3 minutes, in case it is another car);
+        uint32_t nw = millis();                                                                //         a dead CAN side: one K-line start per minute at most
+        if (seen && ((uint32_t)(nw - kSearchAt) < 180000u || (kTryAt && (uint32_t)(nw - kTryAt) < 180000u))) break;
+        if (!seen && kTryAt && (uint32_t)(nw - kTryAt) < 60000u) break;
+      } else if (seen && (kSweep++ % 3) != 2) break;                                          // frames fly but the engine ECU is not answering (ignition off?): the K-line (a long search) only every 3rd sweep, so a waking ECU is found fast
+      kTryAt = millis() | 1;
       // K-line. When no CAN frame flies at all, a listener on the CAN pins runs meanwhile: the search ends the moment the car's bus wakes up
       if (!seen) canWatchStart(s250first);
       ok = wTryK(5);
@@ -917,6 +927,99 @@ static bool pollPid(uint8_t pid, int& fails) {
     if (pid == 0x51) { int f = b[0]; if (f >= 0x10 && f <= 0x15) ecuHybrid = true; if (f == 4 || f == 0x12) { ecuDiesel = true; ecuDieselKnown = true; } }
   } else { fails++; notePidFail(pid); if (pid == 0x0C || pid == 0x0D) ftSilent++; return false; }
   return true;
+}
+
+// ---------- v1.4.6: the gauge learns which PIDs the ECU really answers ----------
+// Some ECUs (Isuzu 1.9) answer PIDs they do not list in their support bitmaps: after the link is up every known PID that is not on the list is asked once in the background
+// (short wait, under 8% of the bus time), a valid answer puts it on the screens. What was learned is kept per car (VIN) in NVS, 3 cars, and shown at once next time.
+struct LProf { uint32_t vin; uint8_t proto, flags; int8_t model; uint8_t rsv; uint8_t ans[32], tried[32]; };   // vin: hash of the VIN (0 = no VIN); flags: 1 used, 2 diesel known, 4 diesel; ans: answered, tried: asked twice without an answer (or answered)
+struct LStore { uint8_t ver, next, last, rsv; LProf p[3]; };
+static LStore lps;                                                  // the learned cars (saved as one blob, "lprof")
+static volatile bool lpDirty = false; static volatile uint32_t lpDirtyAt = 0;
+static int8_t lpCur = -1;                                           // profile of the car on this link (OBD task only)
+static uint8_t lAsk[256];                                           // learning requests per PID on this link
+static uint8_t lFrom[32];                                           // PIDs that are on the screens only because the profile says so (not listed, not answered on this link yet)
+static uint32_t lUpAt = 0, lNextAt = 0, lNextIter = 0, lPass0Ms = 0; static uint8_t lPass = 0; static bool lDone = false; static uint16_t lLearned = 0, lAsked = 0;
+static inline bool lBit(const uint8_t* b, int i) { return (b[i >> 3] >> (i & 7)) & 1; }
+static inline void lSet(uint8_t* b, int i) { b[i >> 3] |= (uint8_t)(1 << (i & 7)); }
+static inline void lClr(uint8_t* b, int i) { b[i >> 3] &= (uint8_t)~(1 << (i & 7)); }
+static void lpTouch() { if (!lpDirty) lpDirtyAt = millis(); lpDirty = true; }
+static uint32_t lpVinHash() {                                       // FNV-1a of the VIN; 0 = no VIN
+  if (strlen(vinBuf) < 11) return 0;
+  uint32_t h = 2166136261u; for (const char* c = vinBuf; *c; c++) { h ^= (uint8_t)*c; h *= 16777619u; }
+  return h ? h : 1;
+}
+static bool lAnsweredHere(uint8_t id) { return page[id] && (int32_t)(page[id] - lUpAt) >= 0; }
+static void lpUse(int i) {                                          // the profile's answered PIDs go on the screens at once (they are checked by the normal polling: one that stays silent is handled like any listed PID that never answers)
+  lpCur = (int8_t)i; bool any = false;
+  for (int k = 0; k < NPID; k++) { uint8_t id = PIDS[k].id; if (lBit(lps.p[i].ans, id) && !psup[id]) { psup[id] = true; lSet(lFrom, id); any = true; } }
+  if (any) wantsDirty = true;
+}
+static void lpDrop() {                                              // the profile was another car's: what it put on the screens and has not answered here goes again
+  for (int id = 1; id < 256; id++) if (lBit(lFrom, id) && !lAnsweredHere((uint8_t)id)) psup[id] = false;
+  memset(lFrom, 0, sizeof lFrom); lpCur = -1; wantsDirty = true;
+}
+static void learnLinkUp() {                                         // the link is up: the car that was here last time (same bus) is assumed until the VIN says otherwise
+  memset(lAsk, 0, sizeof lAsk); memset(lFrom, 0, sizeof lFrom);
+  lUpAt = millis(); lNextAt = lUpAt + 1000; lNextIter = 0; lPass = 0; lDone = false; lPass0Ms = 0; lLearned = 0; lAsked = 0; lpCur = -1;
+  int i = lps.last;
+  if (i < 3 && (lps.p[i].flags & 1) && lps.p[i].proto == protoNum) lpUse(i);
+}
+static void learnVin() {                                            // the VIN was read (or not): the profile of this car, a new one when it is not known (round robin over 3)
+  uint32_t h = lpVinHash(); int f = -1;
+  for (int i = 0; i < 3; i++) if ((lps.p[i].flags & 1) && lps.p[i].vin == h) f = i;
+  if (f < 0 && h && lpCur >= 0 && lps.p[lpCur].vin == 0) f = lpCur;  // learned without a VIN on this bus before: it is this car
+  if (lpCur >= 0 && f != lpCur) lpDrop();
+  if (f < 0) {
+    for (int i = 0; i < 3 && f < 0; i++) if (!(lps.p[i].flags & 1)) f = i;
+    if (f < 0) { f = lps.next % 3; lps.next = (uint8_t)((f + 1) % 3); }
+    memset(&lps.p[f], 0, sizeof(LProf)); lps.p[f].model = -1;
+  } else if (f != lpCur) lpUse(f);
+  LProf& P = lps.p[f];
+  P.vin = h; P.flags |= 1; P.proto = (uint8_t)protoNum; P.model = (int8_t)vehModel;
+  if (ecuDieselKnown) { P.flags |= 2; if (ecuDiesel) P.flags |= 4; else P.flags &= (uint8_t)~4; }
+  lpCur = (int8_t)f; lps.last = (uint8_t)f; lpTouch();
+}
+static const uint8_t LFIRST[] = {0x0C, 0x0D, 0x05, 0x04, 0x11, 0x0B, 0x0F, 0x10, 0x06, 0x07, 0x08, 0x09, 0x0E, 0x2F, 0x33, 0x46, 0x5C, 0x5E, 0x42, 0x23, 0x59, 0x62, 0x63, 0x51};
+static uint8_t lOrd[sizeof LFIRST + NPID]; static int lOrdN = 0;
+static uint8_t lOrder(int k) {                                      // RPM and speed first (an ECU may list nothing at all), then the common ones, then the rest of PIDS[] in order
+  if (!lOrdN) {
+    for (unsigned j = 0; j < sizeof LFIRST; j++) lOrd[lOrdN++] = LFIRST[j];
+    for (int i = 0; i < NPID; i++) { uint8_t id = PIDS[i].id; bool f = false; for (unsigned j = 0; j < sizeof LFIRST; j++) if (LFIRST[j] == id) f = true; if (!f) lOrd[lOrdN++] = id; }
+  }
+  return k < lOrdN ? lOrd[k] : 0;
+}
+static void learnTick() {                                           // at most one learning request, between two polling rounds
+  if (lDone || vinPending || lpCur < 0 || lpCur > 2 || req || abortWait() || !linkIsUp()) return;
+  uint32_t now = millis();
+  if ((int32_t)(now - lNextAt) < 0 || (int32_t)(iterNow - lNextIter) < 0) return;
+  if (protoNum < 6 && !kP3Lock && kP3 > 12 && (uint32_t)(now - lUpAt) < 30000u) return;   // K-line: the pause between requests settles first (learning traffic must not disturb that)
+  LProf& P = lps.p[lpCur];
+  for (int id = 1; id < 256; id++) if (lBit(lFrom, id) && !lAnsweredHere((uint8_t)id) && pback[id] >= 3) { lClr(P.ans, id); lClr(P.tried, id); lClr(lFrom, id); lpTouch(); }   // the profile said so but it never answers here: forgotten (it is asked again next time)
+  int pid = -1; bool dsl = vehDiesel();
+  for (int k = 0; pid < 0; k++) {
+    uint8_t id = lOrder(k); if (!id) break;
+    if (psup[id] || lBit(P.tried, id) || lAsk[id] != lPass) continue;
+    if ((id == 0x23 || id == 0x59) && !dsl) continue;                // rail pressure: a diesel's (as in v1.4.4)
+    if (lAnsweredHere(id)) { psup[id] = true; lSet(P.ans, id); lSet(P.tried, id); lpTouch(); wantsDirty = true; continue; }    // answered already (RPM is always asked)
+    pid = id;
+  }
+  if (pid < 0) {
+    if (lPass == 0) { if (!lPass0Ms) lPass0Ms = now - lUpAt; if ((uint32_t)(now - lUpAt) >= 60000u) lPass = 1; else lNextAt = lUpAt + 60000u; return; }   // once more after a minute: some ECUs wake up slowly
+    lDone = true; lpTouch(); return;
+  }
+  uint8_t b[9]; int n = 0; uint32_t t0 = millis();
+  lAsk[pid]++; lAsked++; lReq = true;
+  bool got = queryPid((uint8_t)pid, b, n, protoNum >= 6 ? 80 : 300);     // CAN: ISO 15765-4 allows the ECU 50 ms (longer = "response pending", which is waited for); K-line: 300 ms
+  lReq = false;
+  uint32_t t1 = millis(), d = t1 - t0;
+  int need = pidLen((uint8_t)pid); if (need < 1) need = 1;
+  float v = got && n >= need ? decodePid((uint8_t)pid, b, n) : NAN;
+  if (got && n >= need && v == v && plausible((uint8_t)pid, v)) {
+    storePid((uint8_t)pid, b, n, t1); psup[pid] = true; lSet(P.ans, pid); lSet(P.tried, pid); lLearned++; lpTouch(); wantsDirty = true;
+  } else if (lAsk[pid] >= 2) { lSet(P.tried, pid); lpTouch(); }
+  if (d < 5) d = 5;
+  lNextAt = t1 + d * 12; lNextIter = iterNow + 3;                   // the request's own time x 12 of polling in between: under 8% of the bus time, and never two in a row
 }
 
 // ---------- CAN listen (v1.0.12) ----------
@@ -1353,7 +1456,7 @@ void obdTask(void*) {
     if (!linkIsUp()) {
       linkState = 1;
       if (!elmInit()) { linkDown(); if (!reconnectReq && !demoMode) vTaskDelay(300); continue; }            // nothing found yet: the sweep is repeated (ignition off, bus asleep)
-      discoverPids(); detectVehicle(); probeHidden(); fails = 0; iter = 0; linkState = 2; lastMil = millis(); wantsDirty = true;
+      discoverPids(); learnLinkUp(); detectVehicle(); probeHidden(); fails = 0; iter = 0; linkState = 2; lastMil = millis(); wantsDirty = true;
     }
     while (!demoMode && linkIsUp() && fails < 8 && !reconnectReq && linkMode == 0) {
       if (req == 1) { req = 0; doReadCodes(); }
@@ -1371,7 +1474,7 @@ void obdTask(void*) {
         static const uint8_t TP[2] = {0x49, 0x11};                                          // accelerator pedal D first, then throttle position (they follow each other)
         for (int i = 0; i < 2 && !thrFast; i++) if (psup[TP[i]] && want[TP[i]] == 2 && (int32_t)(iterNow - pskip[TP[i]]) >= 0) thrFast = TP[i];
       }
-      if (vinPending && iter >= 6) { vinPending = false; readVin(); }
+      if (vinPending && iter >= 6) { vinPending = false; readVin(); learnVin(); }
       if (multiOk && protoNum >= 6) {
         // CAN: RPM, speed and up to 4 more PIDs travel in ONE request (the last place rotates the background PIDs: alerts, trip, graphs)
         uint8_t ids[6]; int cnt = 0, single = -1;
@@ -1412,6 +1515,7 @@ void obdTask(void*) {
           else pollOther(rrFg, rrBg, iter % 4 == 3 && k == bgk, fails);                // on-screen PIDs 3 rounds out of 4, background ones in between
         }
       }
+      if (fails < 8) learnTick();                                     // v1.4.6: one PID the car did not list, now and then
       if (millis() - lastMil > (protoNum >= 6 ? 2000u : 4000u)) { pollPid(0x01, fails); lastMil = millis(); }   // warning lamp / readiness bits (K-line: every request counts, so less often)
       if ((iter & 7) == 0) vTaskDelay(1); else taskYIELD();           // the bus calls wait for the car themselves; a breath for the idle task now and then
     }
@@ -2157,6 +2261,19 @@ static void graphSample() {
 }
 
 // ---------- persistence ----------
+static void lpLoad() {                                    // v1.4.6: the learned cars (prefs open)
+  if (prefs.getBytes("lprof", &lps, sizeof lps) != sizeof lps || lps.ver != 1) { memset(&lps, 0, sizeof lps); lps.ver = 1; }
+  if (lps.next > 2) lps.next = 0; if (lps.last > 2) lps.last = 0;
+}
+static void lpSave() {                                    // one blob, written at most once a minute while the gauge learns (flash wear)
+  static LStore c; lpDirty = false; memcpy(&c, &lps, sizeof c);
+  prefs.begin("gauge", false); prefs.putBytes("lprof", &c, sizeof c); prefs.end();
+}
+static void lpClear() {                                   // the owner tapped "Auto (from VIN)" on the VEHICLE page: every learned car is forgotten and the gauge learns again from scratch
+  memset(lps.p, 0, sizeof lps.p); lps.ver = 1; lps.next = 0; lps.last = 0; lpSave();
+  lastProto = 0; protoDirty = true;
+  if (linkMode == 0 && !demoMode) { linkState = 1; reconnectReq = true; }
+}
 static void loadPrefs() {
   prefs.begin("gauge", true);
   firstRun = !prefs.isKey("inv");
@@ -2174,6 +2291,7 @@ static void loadPrefs() {
   nvmap = prefs.getInt("nvmap", 0); if (nvmap < 0 || nvmap > 8 || prefs.getBytes("vmap", vmap, sizeof vmap) != sizeof vmap) nvmap = 0;
   uint8_t s[6]; if (prefs.getBytes("slots", s, 6) == 6) { bool good = true; for (int i = 0; i < 6; i++) if (s[i] >= NMET) good = false; if (good) memcpy(slots, s, 6); }
   peaksClear(pkA); { Peaks tmp; if (prefs.getBytes("pkall", &tmp, sizeof tmp) == sizeof tmp) pkA = tmp; }
+  lpLoad();
   prefs.end();
   applyTheme(th);
   if (shiftRpm < 3000 || shiftRpm > 9000) shiftRpm = 6500;
@@ -3940,17 +4058,17 @@ static void tapVeh(int x, int y, bool first) {
       if (vehModel >= 0 && MODELS[vehModel].brand == i) { int r = 0; for (int k = 0; k < vehModel; k++) if (MODELS[k].brand == i) r++; vehPg = r / VPER; }   // open on the page of the current model
       return;
     }
-    if (hit(x, y, VBX[1], 34 + 3 * 40, 150, 36)) applyVehicle(-1);
+    if (hit(x, y, VBX[1], 34 + 3 * 40, 150, 36)) { lpClear(); applyVehicle(-1); }
   } else {
     int pages = brandPages(vehBrandSel);
     if (pages == 1) {
       if (hit(x, y, 9, 210, 50, 22)) { vehStep = 0; return; }
-      if (hit(x, y, 65, 210, 246, 22)) { applyVehicle(-1); return; }
+      if (hit(x, y, 65, 210, 246, 22)) { lpClear(); applyVehicle(-1); return; }
     } else {
       if (hit(x, y, 9, 210, 44, 22)) { vehStep = 0; return; }
       if (hit(x, y, 57, 210, 34, 22)) { vehPg = (vehPg + pages - 1) % pages; return; }
       if (hit(x, y, 95, 210, 34, 22)) { vehPg = (vehPg + 1) % pages; return; }
-      if (hit(x, y, 189, 210, 122, 22)) { applyVehicle(-1); return; }
+      if (hit(x, y, 189, 210, 122, 22)) { lpClear(); applyVehicle(-1); return; }
     }
     for (int r = 0; r < VPER; r++) if (hit(x, y, VBX[r & 1], 31 + (r >> 1) * 29, 150, 26)) { int m = vehModelAt(r); if (m >= 0) applyVehicle(m); return; }
   }
@@ -4792,6 +4910,8 @@ void loop() {
 
   if (vinNew) { vinNew = false; vinApply(); }
   if (protoDirty) { protoDirty = false; savePrefs(); }
+  { static uint32_t lpAt = 0; static bool lpOnce = false;                                                     // v1.4.6: the learned PIDs: 10 s after the first change, then at most once a minute
+    if (lpDirty && (int32_t)(now - lpDirtyAt) > 10000 && (!lpOnce || now - lpAt > 60000u)) { lpOnce = true; lpAt = now; lpSave(); } }
   if (prefsDirty && now - prefsAt > 1500) { prefsDirty = false; savePrefs(); }
   if (pkDirty && now - pkSaved > 60000u) { pkDirty = false; pkSaved = now; savePrefs(); }
   if (uprotoAt && now - uprotoAt > 1500) { uprotoAt = 0; if (!demoMode) reconnectReq = true; }
