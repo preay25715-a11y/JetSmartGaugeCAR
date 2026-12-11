@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.4.3: a car picked as CAN-only (Isuzu D-MAX 1.9 / MU-X 1.9) is searched on CAN only: the K-line start-up pulses are never sent on its OBD-II plug.
 // v1.4.2: new logo (JetSmartGauge by Preaw Tuner): the start-up splash, the small logo on the SETUP, UPDATE pages (200 x 200 artwork in ui_assets.h, LOGO_PX).
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
@@ -43,7 +44,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.2"
+#define FW_VERSION "v1.4.3"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -68,7 +69,7 @@ static bool engineRan = false, screenOff = false;   // park screen: the engine h
 static uint32_t rpmZeroAt = 0;
 
 // ---------- vehicles (Thai market) ----------
-enum { VF_D = 1, VF_H = 2, VF_T = 4, VF_M = 8 };    // diesel, hybrid, turbo, motorcycle
+enum { VF_D = 1, VF_H = 2, VF_T = 4, VF_M = 8, VF_C = 16 };    // diesel, hybrid, turbo, motorcycle, CAN-only car (v1.4.3: the K-line is never tried)
 struct Model { uint8_t brand; const char* name; uint8_t flags; uint8_t tank; uint16_t cc; uint8_t redline; };   // redline in 100 rpm
 static const char* const BRANDS[7] = {"TOYOTA", "HONDA", "ISUZU", "MITSUBISHI", "NISSAN", "MAZDA", "HONDA BIKE"};
 static const int NBRAND = 7;
@@ -79,8 +80,8 @@ static const Model MODELS[] = {
   {1, "CITY", 0, 40, 1497, 68}, {1, "CITY TURBO", VF_T, 40, 998, 62}, {1, "CITY HEV", VF_H, 40, 1498, 62}, {1, "CIVIC", 0, 47, 1799, 68},
   {1, "CIVIC TURBO", VF_T, 47, 1498, 62}, {1, "JAZZ", 0, 40, 1497, 68}, {1, "BRIO", 0, 35, 1199, 66}, {1, "MOBILIO", 0, 42, 1497, 66},
   {1, "BR-V", 0, 42, 1497, 66}, {1, "HR-V", 0, 50, 1799, 66}, {1, "CR-V", 0, 58, 2356, 66}, {1, "ACCORD", 0, 56, 1998, 66},
-  {2, "D-MAX 1.9", VF_D | VF_T, 76, 1898, 48}, {2, "D-MAX 3.0", VF_D | VF_T, 76, 2999, 46}, {2, "D-MAX 2.5", VF_D | VF_T, 76, 2499, 46},
-  {2, "MU-X 1.9", VF_D | VF_T, 80, 1898, 48}, {2, "MU-X 3.0", VF_D | VF_T, 80, 2999, 46}, {2, "MU-7", VF_D | VF_T, 65, 2999, 46},
+  {2, "D-MAX 1.9", VF_D | VF_T | VF_C, 76, 1898, 48}, {2, "D-MAX 3.0", VF_D | VF_T, 76, 2999, 46}, {2, "D-MAX 2.5", VF_D | VF_T, 76, 2499, 46},
+  {2, "MU-X 1.9", VF_D | VF_T | VF_C, 80, 1898, 48}, {2, "MU-X 3.0", VF_D | VF_T, 80, 2999, 46}, {2, "MU-7", VF_D | VF_T, 65, 2999, 46},
   {3, "TRITON 2.4", VF_D | VF_T, 75, 2442, 46}, {3, "TRITON 2.5", VF_D | VF_T, 75, 2477, 46}, {3, "PAJERO SPORT", VF_D | VF_T, 68, 2442, 46},
   {3, "PAJERO 3.2", VF_D | VF_T, 88, 3200, 45}, {3, "MIRAGE", 0, 35, 1193, 66}, {3, "ATTRAGE", 0, 42, 1193, 66},
   {3, "XPANDER", 0, 45, 1499, 66}, {3, "LANCER EX", 0, 59, 1998, 68}, {3, "OUTLANDER PHEV", VF_H, 45, 2360, 58},
@@ -148,6 +149,7 @@ struct VMap { char c[6]; uint8_t m; };            // VIN characters 4-8 (model /
 static VMap vmap[8]; static int nvmap = 0, vmapNext = 0;
 static volatile bool vinNew = false;             // a VIN was read: loop() applies it
 static int effModel() { return vehModel >= 0 ? vehModel : autoModel; }
+static bool canOnlyCar() { return vehModel >= 0 && (MODELS[vehModel].flags & VF_C) != 0; }   // the owner picked a car that has CAN only (Isuzu 1.9): the K-line wire is never driven, so no start-up pulse can reach the ECUs
 
 // VIN world-manufacturer codes -> brand (0..5 = a brand above, 100+ = another make that is only named)
 struct Wmi { const char* w; uint8_t brand; };
@@ -689,7 +691,7 @@ static bool elmInit() {                      // brings a bus up: the forced one,
     if (!abortWait()) { int p = userProto; ok = p >= 6 ? (canListen(p == 8 || p == 9) && wTryCan(p)) : wTryK(p); }
   } else {
     int lp = lastProto; bool seen = false;
-    if (sweepNo++ == 0 && lp >= 3 && lp <= 9 && !abortWait()) ok = lp >= 6 ? (canListen(lp == 8 || lp == 9) && wTryCan(lp)) : wTryK(lp);
+    if (sweepNo++ == 0 && lp >= 3 && lp <= 9 && !(canOnlyCar() && lp < 6) && !abortWait()) ok = lp >= 6 ? (canListen(lp == 8 || lp == 9) && wTryCan(lp)) : wTryK(lp);
     for (int round = 0; round < 3 && !ok && !abortWait(); round++) {
       kWoke = false; bool s250first = lp == 8 || lp == 9;
       for (int i = 0; i < 2 && !ok && !abortWait(); i++) {                                   // CAN: listen first (nothing is sent to a sleeping bus), the speed that worked last time first
@@ -700,6 +702,7 @@ static bool elmInit() {                      // brings a bus up: the forced one,
         ok = wTryCan(a) || wTryCan(b);
       }
       if (ok || abortWait()) break;
+      if (canOnlyCar()) break;                                                                 // CAN-only car: not found yet (ignition off / CAN module not wired): report it, the caller waits and sweeps CAN again, the K-line stays untouched
       if (seen && (kSweep++ % 3) != 2) break;                                                 // frames fly but the engine ECU is not answering (ignition off?): the K-line (a long search) only every 3rd sweep, so a waking ECU is found fast
       // K-line. When no CAN frame flies at all, a listener on the CAN pins runs meanwhile: the search ends the moment the car's bus wakes up
       if (!seen) canWatchStart(s250first);
@@ -3544,6 +3547,7 @@ static void applyVehicle(int idx) {                 // idx = -1: automatic (from
   vehModel = idx; autoModel = -1; vinNew = vinBuf[0] != 0;     // the VIN is looked at again (remembers a bike model / goes back to automatic)
   if (idx >= 0) { tankL = MODELS[idx].tank; shiftRpm = max(3000, MODELS[idx].redline * 100 - 300); }
   carBuf[0] = 0; slotsCustom = false; autoSlots(); logClear();
+  if (canOnlyCar() && linkMode == 0 && protoNum >= 3 && protoNum <= 5) reconnectReq = true;     // linked over the K-line before the CAN-only car was picked: search again, on CAN
   savePrefs(); nav(PG_SETUP);
 }
 static void stepVal(int& v, int lo, int hi, int dir, int st) { v = constrain(v + dir * st, lo, hi); }
