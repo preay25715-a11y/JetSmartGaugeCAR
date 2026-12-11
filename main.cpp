@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.4.5: CRP (rail pressure) is shown in volts everywhere (Grid, ALL PIDS, dash tile); the CRP page keeps MPa as a reference.
 // v1.4.4: PIDs an ECU answers without listing them (battery volts 42, rail pressure 23 / 59 on a diesel) are found by asking once; the support list is read past an early "no more" bit.
 // v1.4.3: a car picked as CAN-only (Isuzu D-MAX 1.9 / MU-X 1.9) is searched on CAN only: the K-line start-up pulses are never sent on its OBD-II plug.
 // v1.4.2: new logo (JetSmartGauge by Preaw Tuner): the start-up splash, the small logo on the SETUP, UPDATE pages (200 x 200 artwork in ui_assets.h, LOGO_PX).
@@ -45,7 +46,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.4"
+#define FW_VERSION "v1.4.5"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -199,7 +200,7 @@ static const Pid PIDS[] = {
   {0x15, "O2 B1S2 voltage", "V", 2, 0.55f, 0.75f, 'c'}, {0x18, "O2 B2S1 voltage", "V", 2, 0.1f, 0.9f, 'o'},
   {0x19, "O2 B2S2 voltage", "V", 2, 0.55f, 0.75f, 'c'}, {0x1F, "Run time since start", "s", 0, 0, 3600, 'k'},
   {0x21, "Distance with MIL on", "km", 0, 0, 0, 'c'}, {0x22, "Fuel rail pressure (rel)", "kPa", 0, 300, 420, 'c'},
-  {0x23, "Fuel rail pressure (gauge)", "kPa", 0, 6000, 6500, 'c'}, {0x24, "O2 B1S1 lambda", "", 2, 0.97f, 1.03f, 'o'},
+  {0x23, "CRP (rail pressure, gauge)", "kPa", 0, 6000, 6500, 'c'}, {0x24, "O2 B1S1 lambda", "", 2, 0.97f, 1.03f, 'o'},
   {0x25, "O2 B1S2 lambda", "", 2, 0.97f, 1.03f, 'o'}, {0x28, "O2 B2S1 lambda", "", 2, 0.97f, 1.03f, 'o'},
   {0x2C, "Commanded EGR", "%", 0, 0, 18, 'l'}, {0x2D, "EGR error", "%", 1, -3, 3, 'o'},
   {0x2E, "Commanded evap purge", "%", 0, 0, 40, 'l'}, {0x2F, "Fuel tank level", "%", 0, 62, 62, 'c'},
@@ -218,7 +219,7 @@ static const Pid PIDS[] = {
   {0x53, "Evap vapor pressure (abs)", "kPa", 1, 99, 101, 'o'}, {0x54, "Evap vapor pressure (alt)", "Pa", 0, -300, 300, 'o'},
   {0x55, "Short 2nd O2 trim B1", "%", 1, -6, 6, 'o'}, {0x56, "Long 2nd O2 trim B1", "%", 1, 1, 3, 'c'},
   {0x57, "Short 2nd O2 trim B2", "%", 1, -6, 6, 'o'}, {0x58, "Long 2nd O2 trim B2", "%", 1, 1, 3, 'c'},
-  {0x59, "Fuel rail pressure (abs)", "kPa", 0, 6000, 6500, 'c'}, {0x5A, "Relative accel pedal", "%", 0, 5, 55, 'l'},
+  {0x59, "CRP (rail pressure, abs)", "kPa", 0, 6000, 6500, 'c'}, {0x5A, "Relative accel pedal", "%", 0, 5, 55, 'l'},
   {0x5B, "Hybrid battery life", "%", 0, 60, 60, 'c'}, {0x5C, "Engine oil temp", "C", 0, 35, 92, 't'},
   {0x5D, "Fuel injection timing", "deg", 1, -2, 8, 'l'}, {0x5E, "Engine fuel rate", "L/h", 1, 0.8f, 9, 'l'},
   {0x61, "Driver demand torque", "%", 0, 5, 60, 'l'}, {0x62, "Actual engine torque", "%", 0, 5, 60, 'l'},
@@ -1891,11 +1892,16 @@ static float fuelRate(bool& ok, bool& est) {                    // litres per ho
   if (!ol || lam < 0.5f || lam > 1.6f) lam = 1.0f;
   ok = true; return air / (14.7f * lam) * 3600.0f / 745.0f * fuelCal / 100.0f;
 }
-static float crpMPa(bool& ok) {                       // common-rail pressure from the ECU: PID 23 (diesel / direct injection) or 59; kPa -> MPa, times the trim
+static float crpKpa(bool& ok) {                       // common-rail pressure from the ECU as it sends it (kPa): PID 23 (diesel / direct injection) or 59
   bool o; float k;
   if (crpSrc == 2) k = getVal(0x59, o);
   else { k = getVal(0x23, o); if (!o && crpSrc == 0) k = getVal(0x59, o); }
-  ok = o; return k / 1000.0f * crpTrim / 100.0f;
+  ok = o; return k;
+}
+static float crpMPa(bool& ok) { return crpKpa(ok) / 1000.0f * crpTrim / 100.0f; }       // kPa -> MPa, times the trim
+static float crpVoltsOfKpa(float kPa) {               // v1.4.5: the one formula for the CRP volts (the rail pressure as the sensor signal): V0 + (4.50 - V0) x MPa / full scale, MPa = kPa / 1000 x trim
+  float p = kPa / 1000.0f * crpTrim / 100.0f;
+  return (crpV0 + (CRP_VTOP - crpV0) * clampf(p / crpFs, 0, 1.2f)) / 100.0f;
 }
 static bool afrEst = false;                                         // the AFR on screen is an estimate from the narrow band O2 voltage (marked ~O2)
 static float afrO2f = 0; static uint32_t afrO2t = 0;
@@ -1926,7 +1932,7 @@ static float metricVal(int src, bool& ok) {
     }
     case M_BOOST: { float m = getVal(0x0B, o1), b = getVal(0x33, o2); ok = o1; return m - (o2 ? b : 101.0f); }
     case M_FUELRATE: { bool est; float f = fuelRate(ok, est); return f; }
-    case M_CRP: { float p = crpMPa(ok); return (crpV0 + (CRP_VTOP - crpV0) * clampf(p / crpFs, 0, 1.2f)) / 100.0f; }
+    case M_CRP: { float k = crpKpa(ok); return crpVoltsOfKpa(k); }
   }
   ok = false; return 0;
 }
@@ -1943,7 +1949,7 @@ static const Met MET[] = {
   {S_LTFT, "%", 1, NOW_, NOW_, -NOW_, 0x07, 1, -25, 25},     {S_FUEL, "%", 0, NOW_, NOW_, -NOW_, 0x2F, 1, 0, 100},
   {S_RPM, "rpm", 0, NOW_, NOW_, -NOW_, 0x0C, 1, 0, 8000},    {S_SPEED, "km/h", 0, NOW_, NOW_, -NOW_, 0x0D, 1, 0, 200},
   {S_EGT, DEGC, 0, 600, 750, -NOW_, 0x78, 1, 0, 800},        {S_AMBIENT, DEGC, 0, NOW_, NOW_, -NOW_, 0x46, 1, 0, 50},
-  {S_RAIL, "MPa", 1, NOW_, NOW_, -NOW_, 0x23, 0.001f, 0, 200}, {S_PEDAL, "%", 0, NOW_, NOW_, -NOW_, 0x49, 1, 0, 100},
+  {S_RAIL, "V", 2, NOW_, NOW_, -NOW_, M_CRP, 1, 0, 5}, {S_PEDAL, "%", 0, NOW_, NOW_, -NOW_, 0x49, 1, 0, 100},
   {S_TORQUE, "%", 0, NOW_, NOW_, -NOW_, 0x62, 1, 0, 100},    {S_FUELRATE, "L/h", 1, NOW_, NOW_, -NOW_, M_FUELRATE, 1, 0, 30},
   {S_HVBATT, "%", 0, NOW_, NOW_, 20, 0x5B, 1, 0, 100},       {S_CATT, DEGC, 0, 850, 950, -NOW_, 0x3C, 1, 0, 900},
   {S_BARO, "kPa", 0, NOW_, NOW_, -NOW_, 0x33, 1, 80, 110},   {S_LAMBDA, "", 2, NOW_, NOW_, -NOW_, M_LAMBDA, 1, 0.6f, 1.4f},
@@ -2015,7 +2021,7 @@ static const DTile XT[] = {
   XTL(S_ABSLOAD, "%", 0, 0x43, 1), XTL(S_RELTHR, "%", 0, 0x45, 1), XTL(S_THRB, "%", 0, 0x47, 1), XTL(S_CMDTHR, "%", 0, 0x4C, 1),
   XTL(S_PEDE, "%", 0, 0x4A, 1), XTL(S_RELPED, "%", 0, 0x5A, 1), XTL(S_EGRCMD, "%", 0, 0x2C, 1), XTL(S_EGRERR, "%", 1, 0x2D, 1),
   XTL(S_PURGE, "%", 0, 0x2E, 1), XTL(S_EVAPP, "Pa", 0, 0x32, 1), XTL(S_O2CUR, "mA", 2, 0x34, 1), XTL(S_CATT2, DEGC, 0, 0x3E, 1),
-  XTL(S_RAILREL, "kPa", 0, 0x22, 1), XTL(S_RAILABS, "MPa", 1, 0x59, 0.001f), XTL(S_INJTIM, DEG, 1, 0x5D, 1), XTL(S_DEMTQ, "%", 0, 0x61, 1),
+  XTL(S_RAILREL, "kPa", 0, 0x22, 1), XTL(S_RAILABS, "MPa", 1, 0x59, 0.001f) /* v1.4.5: never put on the Grid (crpRaw): the rail pressure is the CRP volts tile */, XTL(S_INJTIM, DEG, 1, 0x5D, 1), XTL(S_DEMTQ, "%", 0, 0x61, 1),
   XTL(S_REFTQ, "Nm", 0, 0x63, 1), XTL(S_ETH, "%", 0, 0x52, 1), XTL(S_WARMUP, "", 0, 0x30, 1), XTL(S_DISTCLR, "km", 0, 0x31, 1),
   XTL(S_TIMECLR, "min", 0, 0x4E, 1), XTL(S_DISTMIL, "km", 0, 0x21, 1), XTL(S_TIMEMIL, "min", 0, 0x4D, 1),
   XTL(S_FUELLOOP, "", 0, 0x03, 1), XTL(S_FUELTYPE, "", 0, 0x51, 1), XTL(S_O2B2S1, "V", 2, 0x18, 1), XTL(S_O2B2S2, "V", 2, 0x19, 1),
@@ -2044,7 +2050,8 @@ static void dtileOf(int i, DTile& t) {                           // tile i of th
 static const int GRID_PG = 16, GRID_MAX = 96;
 static DTile gridT[GRID_MAX]; static int gridN = 0, gridPg = 0, gridPages = 1;
 static bool gridHas(int src) { for (int k = 0; k < gridN; k++) if (gridT[k].src == src) return true; return false; }
-static void gridAdd(const DTile& t) { if (gridN < GRID_MAX && !gridHas(t.src)) gridT[gridN++] = t; }
+static bool crpRaw(int src) { return src == 0x23 || src == 0x59; }     // v1.4.5: the rail pressure is shown as the CRP volts tile only, never as a raw MPa tile
+static void gridAdd(const DTile& t) { if (gridN < GRID_MAX && !gridHas(t.src) && !crpRaw(t.src)) gridT[gridN++] = t; }
 static void gridBuild() {
   bool live = demoMode || linkState == 2;                        // the car (or DEMO) tells which readings exist
   bool filter = !demoMode && linkState == 2;                     // linked: tiles of the usual set that the car does not give are left out
@@ -2054,7 +2061,7 @@ static void gridBuild() {
     for (int i = 0; i < base; i++) { DTile t; dtileOf(i, t); if (!filter || srcSupported(t.src)) gridAdd(t); }
     if (linkMode != 1) {
       for (int m = 0; m < NMET; m++) if (metSupported(m)) { DTile t; metTile(m, t); gridAdd(t); }
-      for (int i = 0; i < NXT; i++) if (srcSupported(XT[i].src)) gridAdd(XT[i]);
+      for (int i = 0; i < NXT; i++) if (srcSupported(XT[i].src) && !crpRaw(XT[i].src)) gridAdd(XT[i]);
     }
   }
   if (gridN == 0) for (int i = 0; i < 16; i++) dtileOf(i, gridT[gridN++]);          // nothing known yet: the usual page
@@ -2894,6 +2901,11 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
 }
 
 // ---------- all PIDs ----------
+static void pidRow(const Pid& p, float v, bool ok, char* b, size_t n, const char*& un) {        // the value and unit of a PID row; v1.4.5: the rail pressure (PID 23 / 59) in CRP volts
+  if (!ok) { strcpy(b, "--"); un = ""; return; }
+  if (p.id == 0x23 || p.id == 0x59) { fmtv(b, n, crpVoltsOfKpa(v), 2); un = "V"; return; }
+  fmtv(b, n, v, p.dec); un = !strcmp(p.unit, "C") ? DEGC : p.unit;
+}
 static void allBuild() { allN = 0; for (int i = 0; i < NPID; i++) if (allMode || demoMode || psup[PIDS[i].id]) allIdx[allN++] = (uint8_t)i; }
 static int allPages() { return max(1, (allN + ALL_ROWS - 1) / ALL_ROWS); }
 static void drawAll() {
@@ -2909,9 +2921,8 @@ static void drawAll() {
     const Pid& p = PIDS[allIdx[k]];
     char id[6]; snprintf(id, sizeof id, "%02X", p.id); txt(F_UM, id, 17, y + 17, T.accL);
     char nm[40]; fitText(nm, sizeof nm, p.name, F_US, 168); txt(F_US, nm, 42, y + 17, T.text);
-    bool ok; float v = getVal(p.id, ok); char b[16];
-    if (ok) fmtv(b, sizeof b, v, p.dec); else strcpy(b, "--");
-    const char* un = !ok ? "" : (!strcmp(p.unit, "C") ? DEGC : p.unit);
+    bool ok; float v = getVal(p.id, ok); char b[16]; const char* un = "";
+    pidRow(p, v, ok, b, sizeof b, un);
     if (ok && (p.id == 0x03 || p.id == 0x51)) pidText(p.id, v, b, sizeof b);                      // a code: its name
     txtVU(F_NM, b, F_LS, un, 304, y + 17, ok ? T.text : T.dim, T.dim, AL_R);
     if (r < ALL_ROWS - 1) hl(15, y + 27, 290, T.sep);
