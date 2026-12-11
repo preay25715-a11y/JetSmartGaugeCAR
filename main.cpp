@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.4.4: PIDs an ECU answers without listing them (battery volts 42, rail pressure 23 / 59 on a diesel) are found by asking once; the support list is read past an early "no more" bit.
 // v1.4.3: a car picked as CAN-only (Isuzu D-MAX 1.9 / MU-X 1.9) is searched on CAN only: the K-line start-up pulses are never sent on its OBD-II plug.
 // v1.4.2: new logo (JetSmartGauge by Preaw Tuner): the start-up splash, the small logo on the SETUP, UPDATE pages (200 x 200 artwork in ui_assets.h, LOGO_PX).
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
@@ -44,7 +45,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.3"
+#define FW_VERSION "v1.4.4"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -635,11 +636,26 @@ static bool queryBitmap(uint8_t pid, uint8_t* b4, uint32_t tmo) {
 
 static void discoverPids() {
   memset(psup, 0, sizeof psup);
+  bool chain = true;                                                   // false once a bitmap says "no further bitmap"
   for (int base = 0; base < 0xE0; base += 0x20) {
     uint8_t b[4];
-    if (!queryBitmap((uint8_t)base, b, base == 0 ? 8000 : 2000)) { if (base == 0) break; else continue; }
+    if (!chain && base > 0x60) break;
+    if (!queryBitmap((uint8_t)base, b, base == 0 ? 8000 : chain ? 2000 : 300)) { if (base == 0) break; else continue; }
     for (int i = 0; i < 32; i++) if (b[i / 8] & (0x80 >> (i % 8))) psup[base + i + 1] = true;
-    if (!(b[3] & 1)) break;
+    if (!(b[3] & 1)) { if (base >= 0x40) break; chain = false; }     // v1.4.4: a list that ends before PID 40 is checked on (0x20, 0x40, 0x60 with a short wait): some ECUs (Isuzu 1.9) clear the "more" bit but answer PIDs 21..60 - the rail pressure, the battery volts
+  }
+}
+static bool vehDiesel();
+static void probeHidden() {                                            // v1.4.4: PIDs the car answers without listing them: asked once after the link is up. Battery volts (42) for every car; rail pressure (23, 59) for a diesel
+  static const uint8_t P[3] = {0x42, 0x23, 0x59};
+  bool dsl = vehDiesel();
+  for (int i = 0; i < 3 && !abortWait(); i++) {
+    uint8_t pid = P[i];
+    if (psup[pid]) continue;
+    if (i > 0 && (!dsl || psup[0x23] || psup[0x59])) continue;
+    char cmd[8]; snprintf(cmd, sizeof cmd, "01%02X", pid);
+    int nm = parseMsgs(elmQuery(cmd, 350), msgs, MAXM);
+    for (int k = 0; k < nm; k++) if (msgs[k].n >= 4 && msgs[k].b[0] == 0x41 && msgs[k].b[1] == pid) { psup[pid] = true; break; }
   }
 }
 
@@ -1336,7 +1352,7 @@ void obdTask(void*) {
     if (!linkIsUp()) {
       linkState = 1;
       if (!elmInit()) { linkDown(); if (!reconnectReq && !demoMode) vTaskDelay(300); continue; }            // nothing found yet: the sweep is repeated (ignition off, bus asleep)
-      discoverPids(); detectVehicle(); fails = 0; iter = 0; linkState = 2; lastMil = millis(); wantsDirty = true;
+      discoverPids(); detectVehicle(); probeHidden(); fails = 0; iter = 0; linkState = 2; lastMil = millis(); wantsDirty = true;
     }
     while (!demoMode && linkIsUp() && fails < 8 && !reconnectReq && linkMode == 0) {
       if (req == 1) { req = 0; doReadCodes(); }
