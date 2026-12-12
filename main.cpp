@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.4.9: Honda K-line: table 0x11 empty but the scan found tables with data: the gauge keeps the ECU awake and reads those tables round-robin, live; the K-line page shows the bytes of one table (tap = next table, changed bytes in colour; raw, not decoded).
 // v1.4.8: Honda K-line: when the ECU answers table 0x11 with no data (n=0) the other tables 01..FF are scanned once (at most once a minute) and the K-line page shows which tables have data and the first bytes of the largest one (raw, not decoded).
 // v1.4.7: K-line is searched every sweep again when no CAN frame flies (as in v1.4.5); no learning requests on K-line; Honda K-line asks the live table up to 3 times and shows why it failed (none / n=<len>).
 // v1.4.6: the gauge learns which PIDs the ECU really answers (not only the ones it lists) in the background, remembers them per car (VIN) and shows them at once next time.
@@ -49,7 +50,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.8"
+#define FW_VERSION "v1.4.9"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -1095,6 +1096,17 @@ static volatile bool klScanDone = false, klScanInc = false;          // a scan f
 static volatile uint16_t klScanCnt = 0; static volatile int16_t klScanCur = -1;   // tables with data / the table being asked now (-1 no scan running)
 static uint32_t klScanAt = 0; static bool klScanHad = false;         // start of the last scan (one a minute at most)
 static void klScanReset() { klScanDone = false; klScanInc = false; klScanCnt = 0; klScanBn = 0; klScanCur = -1; klScanHad = false; for (int i = 0; i < 256; i++) klScanLen[i] = -2; }
+static uint8_t klVw[8][36]; static uint8_t klVwT[8]; static uint8_t klVwN[8]; static volatile uint8_t klVwCnt = 0;   // v1.4.9: viewer: the first 8 tables with data (scan order), their latest bytes
+static volatile uint8_t klVwSel = 0, klVwPg = 0;                     // the table on screen / its page (bytes 33.. of a longer table)
+static uint8_t klVwPrev[36]; static volatile uint8_t klVwPS = 0xFF;  // the selected table one round before (klVwPS: its index, 0xFF none): changed bytes in colour
+static volatile uint32_t klVwRounds = 0; static volatile uint16_t klVwRate = 0; static volatile bool klVwOn = false;   // rounds done / rounds in the last second / the viewer polls now
+static bool klE0 = false;                                            // klConnect failed on an empty table 0x11 (the ECU is awake)
+static void klVwReset() { klVwCnt = 0; klVwSel = 0; klVwPg = 0; klVwPS = 0xFF; klVwRounds = 0; klVwRate = 0; klVwOn = false; klE0 = false; }
+static void klVwPut(int i, const uint8_t* o, int n) {               // the latest reply of viewer table i (n data bytes)
+  if (n > 36) n = 36;
+  if (i == klVwSel) { if (klVwPS == i) memcpy(klVwPrev, klVw[i], 36); else { memset(klVwPrev, 0, 36); memcpy(klVwPrev, o, n); } klVwPS = (uint8_t)i; }   // a newly selected table starts with nothing changed
+  memset(klVw[i], 0, 36); memcpy(klVw[i], o, n); klVwN[i] = (uint8_t)n;
+}
 static volatile uint32_t klOk = 0, klBad = 0;                        // tables answered / requests without a usable answer
 static volatile uint16_t klRate = 0;                                 // tables answered in the last second
 static volatile uint8_t klEchoSt = 0;                                // 0 not known yet, 1 the board repeats what we send, 2 it does not
@@ -1348,6 +1360,7 @@ static void mfbTask(void*) { for (;;) { if (linkMode != 1) mfbPoll(); vTaskDelay
 static void klScan() {                                               // v1.4.8: every other table once, right after an empty table 0x11 (the ECU is awake): what has data, raw
   uint8_t o[40]; int silent = 0; bool ab = false;
   klScanDone = false; klScanInc = false; klScanCnt = 0; klScanBn = 0; klScanHad = true; klScanAt = millis();
+  uint8_t pc = klVwCnt, ps = pc ? klVwT[klVwSel % pc] : 0; klVwCnt = 0; klVwPS = 0xFF;   // v1.4.9: the viewer list is built again (the table on screen stays selected)
   for (int i = 0; i < 256; i++) klScanLen[i] = -2;
   klScanLen[0x11] = 0;
   for (int t = 1; t < 256; t++) {
@@ -1361,10 +1374,12 @@ static void klScan() {                                               // v1.4.8: 
       klScanCnt = klScanCnt + 1; int k = klScanBn;
       if (k >= 6) { k = 0; for (int j = 1; j < 6; j++) if (klScanLen[klScanT[j]] < klScanLen[klScanT[k]]) k = j; if (klScanLen[klScanT[k]] >= n) k = -1; }   // full: the smallest kept table makes room
       if (k >= 0) { klScanT[k] = (uint8_t)t; memset(klScanB[k], 0, 12); memcpy(klScanB[k], o, n > 12 ? 12 : n); if (k == klScanBn) klScanBn++; }
+      if (klVwCnt < 8) { uint8_t c = klVwCnt; klVwT[c] = (uint8_t)t; memset(klVw[c], 0, 36); memcpy(klVw[c], o, n > 36 ? 36 : n); klVwN[c] = (uint8_t)(n > 36 ? 36 : n); klVwCnt = c + 1; }   // v1.4.9
     }
     vTaskDelay(15);                                                  // the next request at once: the ECU must not fall asleep
   }
   klScanCur = -1; klScanDone = !ab;                                  // stopped for the app / a mode change: nothing shown, the next try a minute later
+  { uint8_t s = 0; for (uint8_t j = 0; j < klVwCnt; j++) if (klVwT[j] == ps) s = j; klVwSel = s; }
 }
 static bool klConnect() {                                            // wake, ping, ECU id (the live table is accepted too): all within a few seconds, or the ECU goes back to sleep
   uint8_t r[44], p = 0x72, o[24]; bool e0 = false;                   // e0: the last thing the ECU said was an empty table 0x11 (it is awake)
@@ -1382,6 +1397,7 @@ static bool klConnect() {                                            // wake, pi
       if (n >= 14 && klDecode(o, n, lv)) { memcpy(klT11, o, n); klT11n = (uint8_t)n; klStore(lv); klOk = klOk + 1; klScanDone = false; return true; }   // linked only when the live table really comes
     }
   }
+  klE0 = e0;
   if (e0 && !klAbort() && (!klScanHad || millis() - klScanAt >= 60000)) klScan();   // v1.4.8: awake but no data in 0x11: which tables have data?
   return false;
 }
@@ -1389,17 +1405,38 @@ static void klHexStr(char* d, size_t cap, const uint8_t* b, int n) { size_t k = 
 static void klRun() {                                                // obdTask: this is the whole link while the K-line mode is on
   linkDown(); reconnectReq = false; klSt = 0; linkState = 1;
   bool linked = false; int misses = 0; uint16_t rn = 0; uint32_t tRate = millis();
+  bool vw = false, vUp = false, vHad = false; int vi = 0, vMiss = 0; uint16_t vRn = 0; klVwOn = false;   // v1.4.9: the raw table viewer (table 0x11 empty, the scan found data)
   while (linkMode == 1 && !reconnectReq) {
     mfbPoll();
     uint32_t now = millis();
     if (mfbActive()) {                                               // the Jet Honda APP has the line: answer it, keep off the K wire, count what it reads
-      linked = false;
+      linked = false; vw = false; vUp = false; klVwOn = false; klVwRate = 0;
       if (now - tRate >= 1000) { klRate = mfbRn; mfbRn = 0; tRate = now; }
       vTaskDelay(1); continue;
     }
-    if (demoMode) { linked = false; klSt = 0; klRate = 0; linkState = 0; vTaskDelay(5); continue; }     // DEMO: no wake-ups on the K line, the app link above is still served
+    if (demoMode) { linked = false; vw = false; vUp = false; klVwOn = false; klVwRate = 0; klSt = 0; klRate = 0; linkState = 0; vTaskDelay(5); continue; }     // DEMO: no wake-ups on the K line, the app link above is still served
+    if (vw) {                                                        // v1.4.9: the data tables round-robin, one request each pass (the ECU stays awake), the latest bytes kept
+      uint8_t o[40]; int c = klVwCnt; if (vi >= c) vi = 0;
+      int n = c ? klTable(klVwT[vi], o, sizeof o) : -1;
+      if (n >= 0) { klVwPut(vi, o, n); vHad = true; }
+      if (++vi >= c) {                                               // a round done: table 0x11 once (data there -> the normal link), then the 4-miss rule
+        vi = 0; klVwRounds = klVwRounds + 1; vRn++;
+        if (!klAbort()) {
+          uint8_t t[24]; KlLive lv; vTaskDelay(15); int m = klTable(0x11, t, sizeof t); klLastN = (int16_t)m;
+          if (m >= 14 && klDecode(t, m, lv)) { memcpy(klT11, t, m); klT11n = (uint8_t)m; klStore(lv); klOk = klOk + 1; klScanDone = false; vw = false; vUp = true; klVwOn = false; continue; }
+        }
+        if (vHad) vMiss = 0;
+        else if (++vMiss >= 4) { vw = false; klVwOn = false; klVwRate = 0; continue; }   // 4 rounds without any answer: wake the ECU again (a new scan only after 60 s)
+        vHad = false;
+      }
+      now = millis(); if (now - tRate >= 1000) { klVwRate = vRn; vRn = 0; tRate = now; }
+      vTaskDelay(15);
+      continue;
+    }
     if (!linked) {
-      if (!klConnect()) {
+      bool ok = vUp || klConnect(); vUp = false;                     // vUp: the viewer just got the live table
+      if (!ok) {
+        if (klE0 && klScanDone && klVwCnt && !klAbort()) { vw = true; klVwOn = true; vi = 0; vMiss = 0; vHad = false; vRn = 0; klVwRate = 0; tRate = millis(); linkState = 1; klSt = 3; klRate = 0; continue; }   // v1.4.9: awake, 0x11 empty, data elsewhere: the viewer instead of a new wake
         if (!klAbort()) { linkState = 1; klSt = 3; klRate = 0; }
         for (int i = 0; i < 240 && !klAbort(); i++) vTaskDelay(5);   // the next wake in about a second, but the app is served meanwhile
         continue;
@@ -1431,7 +1468,7 @@ static void klRun() {                                                // obdTask:
     now = millis(); if (now - tRate >= 1000) { klRate = rn; rn = 0; tRate = now; }
     vTaskDelay(1);
   }
-  klClose(); klSt = 0;
+  klClose(); klSt = 0; klVwOn = false;
 }
 
 static void detectVehicle() {
@@ -3925,7 +3962,7 @@ static void linkModeSet(uint8_t m) {                                 // OBD-II o
   if (m == linkMode) return;
   if (m == 1) canPinSel = 0;
   linkMode = m; if (dashMain >= dashN()) dashMain = 0;
-  carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klLastN = -2; klScanReset(); klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
+  carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klLastN = -2; klScanReset(); klVwReset(); klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
   if (vehModel < 0) {                                              // no model picked: a K-line link is a Honda bike, OBD-II is whatever the VIN says
     autoModel = -1;
     if (m == 1) { autoBike = true; if (tankL == 44) tankL = 6; if (shiftRpm == 6500) shiftRpm = 8500; }
@@ -3960,7 +3997,7 @@ static void drawKline() {
   } else if (!up && klScanCur >= 0) { snprintf(b, sizeof b, "scan T%02X ...", (int)klScanCur); txt(F_UM, b, 18, 96, T.dim); }
   else txt(F_UM, "-- -- -- -- -- -- -- -- --", 18, 96, T.dim);
   tile(9, 122, 302, 56);
-  KlLive v; bool have = up && n >= 14 && klDecode(t, n, v);
+  KlLive v; bool have = up && n >= 14 && klDecode(t, n, v); uint8_t vc = klVwCnt;
   if (have) {
     snprintf(b, sizeof b, "RPM %d   KMH %d   TPS %d%%   MAP %d", v.rpm, v.spd, (int)lroundf(fminf(v.tps, 100.0f)), v.map); txt(F_UM, b, 18, 141, T.accL);
     int bv = (int)lroundf(v.batt * 10); snprintf(b, sizeof b, "ECT %d   IAT %d   BATT %d.%dV", v.ect, v.iat, bv / 10, bv % 10); txt(F_UM, b, 18, 157, T.text);
@@ -3968,6 +4005,14 @@ static void drawKline() {
       int ij = (int)lroundf(v.inj * 100), ig = (int)lroundf(v.ign * 10);
       snprintf(b, sizeof b, "INJ %d.%02d ms   IGN %s%d.%d", ij / 100, ij % 100, ig < 0 ? "-" : "", abs(ig) / 10, abs(ig) % 10); txt(F_UM, b, 18, 173, T.text);
     }
+  } else if (!up && klScanDone && vc) {                              // v1.4.9: the selected data table, live, raw: 16 bytes a row on a fixed grid, the bytes changed since the last round in warn colour
+    int s = klVwSel % vc, L = klVwN[s], pg = L > 32 ? (klVwPg & 1) : 0, i0 = pg * 32; bool ch = klVwPS == s;
+    uint8_t d[36], pd[36]; memcpy(d, klVw[s], 36); memcpy(pd, klVwPrev, 36);
+    if (L > 32) snprintf(b, sizeof b, "T%02X n=%d r=%u/s p%d/2", klVwT[s], L, (unsigned)klVwRate, pg + 1); else snprintf(b, sizeof b, "T%02X n=%d r=%u/s", klVwT[s], L, (unsigned)klVwRate);
+    txt(F_UM, b, 18, 141, T.accL);
+    snprintf(b, sizeof b, "%d/%d", s + 1, (int)vc); txt(F_UM, b, 303, 141, T.dim, AL_R);
+    for (int i = i0; i < L && i < i0 + 32; i++) { char h[4]; snprintf(h, sizeof h, "%02X", d[i]); int k = i - i0; txt(F_UM, h, 18 + (k % 16) * 17, k < 16 ? 157 : 173, ch && d[i] != pd[i] ? T.warn : T.text); }
+    if (!L) txt(F_UM, "(empty)", 18, 157, T.dim);
   } else if (!up && klScanDone && klScanBn) {                        // v1.4.8: the largest table with data, raw (its layout is not known: not decoded)
     int k = 0; for (int j = 1; j < klScanBn; j++) if (klScanLen[klScanT[j]] > klScanLen[klScanT[k]]) k = j;
     int L = klScanLen[klScanT[k]]; if (L > 12) L = 12; uint8_t sb[12]; memcpy(sb, klScanB[k], 12);
@@ -3985,7 +4030,10 @@ static void drawKline() {
 static void tapKline(int x, int y, bool first) {
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
-  if (hit(x, y, 247, 4, 64, 20)) linkModeSet(0);
+  if (hit(x, y, 247, 4, 64, 20)) { linkModeSet(0); return; }
+  uint8_t c = klVwCnt; if (!c || !klScanDone || klSt == 2) return;   // v1.4.9: the raw viewer is on screen
+  if (hit(x, y, 9, 122, 302, 56)) { klVwSel = (uint8_t)((klVwSel + 1) % c); klVwPg = 0; redraw = true; }   // the live tile: the next table
+  else if (hit(x, y, 9, 210, 151, 26)) { klVwPg = klVwPg ^ 1; redraw = true; }                           // the left half of the status tile: page 1 / 2 (bytes 33..)
 }
 static void drawBus() {                                              // OBD-II over the CAN / K-line modules: what the gauge found and how fast the car answers
   if (linkMode == 1) { drawKline(); return; }
