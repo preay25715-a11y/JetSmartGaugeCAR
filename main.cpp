@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.4.7: K-line is searched every sweep again when no CAN frame flies (as in v1.4.5); no learning requests on K-line; Honda K-line asks the live table up to 3 times and shows why it failed (none / n=<len>).
 // v1.4.6: the gauge learns which PIDs the ECU really answers (not only the ones it lists) in the background, remembers them per car (VIN) and shows them at once next time.
 // v1.4.5: CRP (rail pressure) is shown in volts everywhere (Grid, ALL PIDS, dash tile); the CRP page keeps MPa as a reference.
 // v1.4.4: PIDs an ECU answers without listing them (battery volts 42, rail pressure 23 / 59 on a diesel) are found by asking once; the support list is read past an early "no more" bit.
@@ -47,7 +48,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.6"
+#define FW_VERSION "v1.4.7"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -704,7 +705,7 @@ static bool wTryK(int p) {                   // 5 = ISO 14230-4 fast start; 4 / 
 }
 static void canWatchStop() { if (canWatching) canStop(); }
 static uint8_t sweepNo = 0, kSweep = 0;                  // 0 = the first sweep since the link was lost / asked for: the bus that worked last time goes first
-static uint32_t kTryAt = 0, kSearchAt = 0;              // v1.4.6: last K-line start of an automatic search / start of the present search (a car that linked on CAN before gets no K-line pulse while CAN frames fly)
+static uint32_t kTryAt = 0, kSearchAt = 0;              // v1.4.6: last K-line start of an automatic search / start of the present search (a car that linked on CAN before gets no K-line pulse while CAN frames fly; only used then)
 static bool elmInit() {                      // brings a bus up: the forced one, the one that worked last time, then CAN (only where frames are flying), then the K-line
   linkDown(); protoNum = 0;
   bool ok = false;
@@ -726,9 +727,8 @@ static bool elmInit() {                      // brings a bus up: the forced one,
       if (ok || abortWait()) break;
       if (canOnlyCar()) break;                                                                 // CAN-only car: not found yet (ignition off / CAN module not wired): report it, the caller waits and sweeps CAN again, the K-line stays untouched
       if (lp >= 6) {                                                                           // v1.4.6: the car linked on CAN last time: while CAN frames fly the K-line stays quiet (after 3 minutes of searching one start per 3 minutes, in case it is another car);
-        uint32_t nw = millis();                                                                //         a dead CAN side: one K-line start per minute at most
+        uint32_t nw = millis();                                                                //         v1.4.7: no CAN frame at all: the K-line is tried in every sweep, as in v1.4.5
         if (seen && ((uint32_t)(nw - kSearchAt) < 180000u || (kTryAt && (uint32_t)(nw - kTryAt) < 180000u))) break;
-        if (!seen && kTryAt && (uint32_t)(nw - kTryAt) < 60000u) break;
       } else if (seen && (kSweep++ % 3) != 2) break;                                          // frames fly but the engine ECU is not answering (ignition off?): the K-line (a long search) only every 3rd sweep, so a waking ECU is found fast
       kTryAt = millis() | 1;
       // K-line. When no CAN frame flies at all, a listener on the CAN pins runs meanwhile: the search ends the moment the car's bus wakes up
@@ -961,11 +961,13 @@ static void lpDrop() {                                              // the profi
 }
 static void learnLinkUp() {                                         // the link is up: the car that was here last time (same bus) is assumed until the VIN says otherwise
   memset(lAsk, 0, sizeof lAsk); memset(lFrom, 0, sizeof lFrom);
-  lUpAt = millis(); lNextAt = lUpAt + 1000; lNextIter = 0; lPass = 0; lDone = false; lPass0Ms = 0; lLearned = 0; lAsked = 0; lpCur = -1;
+  lUpAt = millis(); lNextAt = lUpAt + 1000; lNextIter = 0; lPass = 0; lDone = false; lPass0Ms = 0; lLearned = 0; lAsked = 0; lpCur = -1; lReq = false;
+  if (protoNum < 6) { lDone = true; return; }                        // v1.4.7: K-line (ISO 9141 / KWP): no learning, no profile PIDs: the support lists + probeHidden() as in v1.4.5
   int i = lps.last;
   if (i < 3 && (lps.p[i].flags & 1) && lps.p[i].proto == protoNum) lpUse(i);
 }
 static void learnVin() {                                            // the VIN was read (or not): the profile of this car, a new one when it is not known (round robin over 3)
+  if (protoNum < 6) return;                                         // v1.4.7: K-line: no profiles
   uint32_t h = lpVinHash(); int f = -1;
   for (int i = 0; i < 3; i++) if ((lps.p[i].flags & 1) && lps.p[i].vin == h) f = i;
   if (f < 0 && h && lpCur >= 0 && lps.p[lpCur].vin == 0) f = lpCur;  // learned without a VIN on this bus before: it is this car
@@ -990,10 +992,10 @@ static uint8_t lOrder(int k) {                                      // RPM and s
   return k < lOrdN ? lOrd[k] : 0;
 }
 static void learnTick() {                                           // at most one learning request, between two polling rounds
+  if (protoNum < 6 || linkMode == 1 || demoMode) return;            // v1.4.7: CAN only: K-line traffic and timing stay exactly as in v1.4.5
   if (lDone || vinPending || lpCur < 0 || lpCur > 2 || req || abortWait() || !linkIsUp()) return;
   uint32_t now = millis();
   if ((int32_t)(now - lNextAt) < 0 || (int32_t)(iterNow - lNextIter) < 0) return;
-  if (protoNum < 6 && !kP3Lock && kP3 > 12 && (uint32_t)(now - lUpAt) < 30000u) return;   // K-line: the pause between requests settles first (learning traffic must not disturb that)
   LProf& P = lps.p[lpCur];
   for (int id = 1; id < 256; id++) if (lBit(lFrom, id) && !lAnsweredHere((uint8_t)id) && pback[id] >= 3) { lClr(P.ans, id); lClr(P.tried, id); lClr(lFrom, id); lpTouch(); }   // the profile said so but it never answers here: forgotten (it is asked again next time)
   int pid = -1; bool dsl = vehDiesel();
@@ -1084,6 +1086,7 @@ static void doListen() {
 #define KL_TX 27                                                     // here -> K-line module RX
 #endif
 static uint8_t klT11[24]; static volatile uint8_t klT11n = 0;        // the last live table (bytes after "71 11"), as the ECU sent it
+static volatile int16_t klLastN = -2;                               // v1.4.7: data length of the last table 0x11 request: -1 = no answer, >= 0 = bytes after "71 11", -2 = not asked yet (K-line page diagnostics)
 static uint8_t klId[10]; static volatile uint8_t klIdN = 0;          // ECU id (table 0x00)
 static volatile uint32_t klOk = 0, klBad = 0;                        // tables answered / requests without a usable answer
 static volatile uint16_t klRate = 0;                                 // tables answered in the last second
@@ -1344,8 +1347,12 @@ static bool klConnect() {                                            // wake, pi
     if (n < 0 && !klAbort()) n = klTable(0x00, o, sizeof o);
     if (n >= 0) { klIdN = (uint8_t)(n > 10 ? 10 : n); memcpy(klId, o, klIdN); } else klIdN = 0;   // an ECU without table 0 may still give the live table
     if (klAbort()) break;
-    KlLive lv; n = klTable(0x11, o, sizeof o);
-    if (n >= 14 && klDecode(o, n, lv)) { memcpy(klT11, o, n); klT11n = (uint8_t)n; klStore(lv); klOk = klOk + 1; return true; }   // linked only when the live table really comes
+    KlLive lv;
+    for (int t = 0; t < 3 && !klAbort(); t++) {                      // v1.4.7: the live table up to 3 times (a slow ECU after the id table)
+      if (t) { vTaskDelay(40); if (klAbort()) break; }
+      n = klTable(0x11, o, sizeof o); klLastN = (int16_t)n;
+      if (n >= 14 && klDecode(o, n, lv)) { memcpy(klT11, o, n); klT11n = (uint8_t)n; klStore(lv); klOk = klOk + 1; return true; }   // linked only when the live table really comes
+    }
   }
   return false;
 }
@@ -1382,7 +1389,10 @@ static void klRun() {                                                // obdTask:
     }
     if (listenWant) listenSt = 4;                                    // the CAN listen page has nothing to listen to here
     uint8_t t[24]; int n = klTable(0x11, t, sizeof t); KlLive lv;
-    if (n >= 14 && klDecode(t, n, lv)) {
+    bool good = n >= 14 && klDecode(t, n, lv);
+    if (!good && !klAbort()) { vTaskDelay(30); if (!klAbort()) { n = klTable(0x11, t, sizeof t); good = n >= 14 && klDecode(t, n, lv); } }   // v1.4.7: a miss is asked once more before it counts
+    klLastN = (int16_t)n;
+    if (good) {
       memcpy(klT11, t, n); klT11n = (uint8_t)n; klStore(lv); klOk = klOk + 1; rn++; misses = 0;
     } else {
       klBad = klBad + 1;
@@ -3886,7 +3896,7 @@ static void linkModeSet(uint8_t m) {                                 // OBD-II o
   if (m == linkMode) return;
   if (m == 1) canPinSel = 0;
   linkMode = m; if (dashMain >= dashN()) dashMain = 0;
-  carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
+  carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klLastN = -2; klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
   if (vehModel < 0) {                                              // no model picked: a K-line link is a Honda bike, OBD-II is whatever the VIN says
     autoModel = -1;
     if (m == 1) { autoBike = true; if (tankL == 44) tankL = 6; if (shiftRpm == 6500) shiftRpm = 8500; }
@@ -3905,7 +3915,8 @@ static void drawKline() {
   lab(demoMode ? S_DEMO : up ? S_CONNECTED : S_CONNECTING, LB_TILE, 303, tby(48), demoMode ? T.warn : up ? T.good : T.warn, AL_R);
   tile(9, 64, 302, 54);
   lab(S_KLTABLE, LB_TILE, 18, tby(77), T.dim);
-  snprintf(b, sizeof b, "%u/s", (unsigned)klRate); txt(F_UM, up ? b : "--", 303, 78, T.text, AL_R);
+  if (up) { snprintf(b, sizeof b, "%u/s", (unsigned)klRate); txt(F_UM, b, 303, 78, T.text, AL_R); }
+  else { int16_t ln = klLastN; if (ln >= 0) snprintf(b, sizeof b, "n=%d", (int)ln); txt(F_UM, ln == -1 ? "none" : ln >= 0 ? b : "--", 303, 78, ln == -2 ? T.dim : T.warn, AL_R); }   // v1.4.7: why the live table is not taken (no answer / its length)
   uint8_t n = klT11n; uint8_t t[24]; memcpy(t, klT11, sizeof t);
   if (n >= 14 && up) {
     hexBytes(b, sizeof b, t, n > 9 ? 9 : n); txt(F_UM, b, 18, 96, T.text);
