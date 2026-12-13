@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.0: the black-red theme is gone (black-blue only, no theme cards on SETUP); the manual bus picker (SETUP 2 PROTOCOL row) is gone: the bus is always found automatically (CAN / K-line).
 // v1.4.9: Honda K-line: table 0x11 empty but the scan found tables with data: the gauge keeps the ECU awake and reads those tables round-robin, live; the K-line page shows the bytes of one table (tap = next table, changed bytes in colour; raw, not decoded).
 // v1.4.8: Honda K-line: when the ECU answers table 0x11 with no data (n=0) the other tables 01..FF are scanned once (at most once a minute) and the K-line page shows which tables have data and the first bytes of the largest one (raw, not decoded).
 // v1.4.7: K-line is searched every sweep again when no CAN frame flies (as in v1.4.5); no learning requests on K-line; Honda K-line asks the live table up to 3 times and shows why it failed (none / n=<len>).
@@ -21,7 +22,7 @@
 // v1.4.2: new logo (JetSmartGauge by Preaw Tuner): the start-up splash, the small logo on the SETUP, UPDATE pages (200 x 200 artwork in ui_assets.h, LOGO_PX).
 // v1.0.15: Honda K-line board on the OBD2 / 6-pin plug (table protocol); AFR log (petrol), CRP log (diesel); USB link to the Jet Honda APP (MFB-LINK).
 // OBD-II for Toyota / Honda / Isuzu / Mitsubishi / Nissan / Mazda (and any OBD-II car),
-// demo mode, Thai/English UI, black-blue / black-red themes, boot logo.   Needs ui_assets.h next to this file.
+// demo mode, Thai/English UI, black-blue theme, boot logo.   Needs ui_assets.h next to this file.
 #include <Arduino.h>
 #include <SPI.h>
 #include <math.h>
@@ -50,7 +51,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.4.9"
+#define FW_VERSION "v1.5.0"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -667,7 +668,7 @@ static void probeHidden() {                                            // v1.4.4
 }
 
 static int lastProto = 0;                    // bus that worked last time (saved), tried first
-static int userProto = 0;                    // 0 = automatic, 3..9 = bus forced from Setup 2 (saved): 3 ISO 9141, 4 / 5 KWP2000, 6..9 CAN
+static int userProto = 0;                    // 0 = automatic. v1.5.0: always 0 (the SETUP 2 picker is gone, the saved key is ignored); 3..9 would force a bus: 3 ISO 9141, 4 / 5 KWP2000, 6..9 CAN
 static volatile bool protoDirty = false;
 static bool replyIs0100(const String& r) {
   int nm = parseMsgs(r, msgs, MAXM);
@@ -1659,18 +1660,15 @@ static inline uint16_t c565(Rgb c) { return (uint16_t)(((c.r & 0xF8) << 8) | ((c
 constexpr uint16_t C(uint8_t r, uint8_t g, uint8_t b) { return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)); }
 struct Theme { Rgb bg, panel, panel2, line, dark, acc, accL, acc2, accD, dim, text, hot, good, warn, track, disc, discLine, tabbg, tabline, sep, chartbg, grid, onacc; };
 struct Pal { uint16_t bg, panel, panel2, line, dark, acc, accL, acc2, accD, dim, text, hot, good, warn, track, disc, discLine, tabbg, tabline, sep, chartbg, grid, onacc; };
-static const int NTHEME = 2;
+static const int NTHEME = 1;                  // v1.5.0: black-blue only (the black-red theme is gone)
 static const Theme THEMES[NTHEME] = {
   // 0 = black-blue
   {{6, 13, 27}, {10, 20, 38}, {14, 28, 53}, {23, 49, 92}, {18, 36, 74}, {47, 140, 255}, {155, 216, 255}, {74, 163, 255}, {27, 95, 216}, {111, 136, 179}, {232, 241, 255},
    {255, 77, 94}, {53, 224, 176}, {255, 176, 32}, {16, 33, 63}, {6, 15, 32}, {20, 41, 79}, {5, 13, 28}, {15, 33, 64}, {17, 36, 68}, {6, 16, 31}, {18, 38, 74}, {2, 16, 36}},
-  // 1 = black-red
-  {{13, 6, 9}, {24, 10, 14}, {38, 15, 21}, {88, 34, 46}, {60, 22, 30}, {255, 70, 85}, {255, 170, 178}, {255, 110, 120}, {170, 30, 50}, {178, 138, 146}, {255, 240, 241},
-   {255, 176, 32}, {53, 224, 176}, {255, 222, 110}, {46, 18, 24}, {16, 6, 9}, {70, 26, 35}, {11, 5, 8}, {50, 20, 27}, {52, 22, 30}, {15, 7, 10}, {56, 24, 32}, {30, 2, 6}},
 };
 static Theme TA = THEMES[0];                  // current theme as RGB888 ...
 static Pal T;                                 // ... and as RGB565
-static int theme = 0;
+static int theme = 0;                         // always 0 since v1.5.0 (one theme; the INFO frame sends 0 in byte 13)
 static void applyTheme(int t) {
   static_assert(sizeof(Theme) == 23 * 3 && sizeof(Pal) == 23 * 2, "theme layout");
   if (t < 0 || t >= NTHEME) t = 0;
@@ -2354,7 +2352,7 @@ static void loadPrefs() {
   prefs.begin("gauge", true);
   firstRun = !prefs.isKey("inv");
   thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
-  shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80); int th = prefs.getInt("theme", 0);
+  shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80);
   dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0);
 #ifdef TFT_INVERSION_ON
   invScreen = prefs.getBool("inv", true);                    // ST7789 boards normally need the inversion on
@@ -2362,14 +2360,14 @@ static void loadPrefs() {
   invScreen = prefs.getBool("inv", false);
 #endif
   linkMode = prefs.getUChar("lmode", 0) == 1 ? 1 : 0; canPinSel = prefs.getUChar("canpin", 0) == 1 ? 1 : 0;
-  vehModel = prefs.getInt("veh", -1); lastProto = prefs.getInt("proto", 0); userProto = prefs.getInt("uproto", 0); unitL100 = prefs.getBool("unitl", false); slotsCustom = prefs.getBool("slc", false);
+  vehModel = prefs.getInt("veh", -1); lastProto = prefs.getInt("proto", 0); userProto = 0; unitL100 = prefs.getBool("unitl", false); slotsCustom = prefs.getBool("slc", false);
   flipScr = prefs.getBool("flip", false); autoBike = prefs.getBool("abike", false); autoModel = prefs.getInt("amodel", -1);
   nvmap = prefs.getInt("nvmap", 0); if (nvmap < 0 || nvmap > 8 || prefs.getBytes("vmap", vmap, sizeof vmap) != sizeof vmap) nvmap = 0;
   uint8_t s[6]; if (prefs.getBytes("slots", s, 6) == 6) { bool good = true; for (int i = 0; i < 6; i++) if (s[i] >= NMET) good = false; if (good) memcpy(slots, s, 6); }
   peaksClear(pkA); { Peaks tmp; if (prefs.getBytes("pkall", &tmp, sizeof tmp) == sizeof tmp) pkA = tmp; }
   lpLoad();
   prefs.end();
-  applyTheme(th);
+  applyTheme(0);                                             // v1.5.0: one theme; a saved "theme" key (black-red) is ignored
   if (shiftRpm < 3000 || shiftRpm > 9000) shiftRpm = 6500;
   if (tankL < 3 || tankL > 200) tankL = 44;                 // motorcycles carry 4-25 L
   if (fuelCal < 70 || fuelCal > 130) fuelCal = 100;
@@ -2381,18 +2379,18 @@ static void loadPrefs() {
   if (autoModel < -1 || autoModel >= NMODEL) autoModel = -1;
   for (int i = 0; i < nvmap; i++) { vmap[i].c[5] = 0; if (vmap[i].m >= NMODEL) vmap[i].m = 0; }
   if (lastProto < 3 || lastProto > 9) lastProto = 0;                 // the J1850 buses (1, 2) of the old ELM327 days are gone
-  if (userProto < 3 || userProto > 9) userProto = 0;
 }
 static void savePrefs() {
   prefs.begin("gauge", false);
   prefs.putBool("thai", thai); prefs.putBool("warn", warnOn); prefs.putBool("park", parkOn); prefs.putBool("colr", colorful); prefs.putBool("afrrec", afrRec); prefs.putBool("appble", appBleOn); prefs.putUChar("dmain", dashMain);
-  prefs.putInt("shift", shiftRpm); prefs.putInt("theme", theme); prefs.putInt("bright", bright); prefs.putBytes("slots", slots, 6); prefs.putBool("slc", slotsCustom);
-  prefs.putInt("tank", tankL); prefs.putInt("fcal", fuelCal); prefs.putInt("crpfs2", crpFs); prefs.putInt("crpv0", crpV0); prefs.putInt("crptrim", crpTrim); prefs.putInt("crpsrc", crpSrc); prefs.putBool("inv", invScreen); prefs.putInt("veh", vehModel); prefs.putInt("proto", lastProto); prefs.putInt("uproto", userProto);
+  prefs.putInt("shift", shiftRpm); prefs.putInt("bright", bright); prefs.putBytes("slots", slots, 6); prefs.putBool("slc", slotsCustom);
+  prefs.putInt("tank", tankL); prefs.putInt("fcal", fuelCal); prefs.putInt("crpfs2", crpFs); prefs.putInt("crpv0", crpV0); prefs.putInt("crptrim", crpTrim); prefs.putInt("crpsrc", crpSrc); prefs.putBool("inv", invScreen); prefs.putInt("veh", vehModel); prefs.putInt("proto", lastProto);
   prefs.putBool("unitl", unitL100);
   prefs.putBool("flip", flipScr); prefs.putBool("abike", autoBike); prefs.putInt("amodel", autoModel);
   prefs.putInt("nvmap", nvmap); prefs.putBytes("vmap", vmap, sizeof vmap);
   prefs.putUChar("lmode", linkMode); prefs.putUChar("canpin", canPinSel);
   prefs.putBytes("pkall", &pkA, sizeof pkA);
+  if (prefs.isKey("theme")) prefs.remove("theme"); if (prefs.isKey("uproto")) prefs.remove("uproto");     // v1.5.0: the keys of the removed theme / bus pickers go (isKey first: no NVS error for a missing key)
   prefs.end();
   firstRun = false;
 }
@@ -3032,7 +3030,7 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
     uint8_t* o = mfbO; int m = 0; char b[32]; int em = effModel();
     o[0] = 1; o[1] = linkMode; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (appConn ? 64 : 0) | (monValid ? 128 : 0));
     o[3] = (uint8_t)protoNum; o[4] = (uint8_t)constrain((int)dtcCount, 0, 255); o[5] = (uint8_t)codeState;
-    mP16(o, 6, em >= 0 ? em : 65535); mP16(o, 8, shiftRpm); o[10] = (uint8_t)constrain(tankL, 0, 255); o[11] = (uint8_t)constrain(fuelCal, 0, 255); o[12] = (uint8_t)constrain(bright, 0, 255); o[13] = (uint8_t)theme;
+    mP16(o, 6, em >= 0 ? em : 65535); mP16(o, 8, shiftRpm); o[10] = (uint8_t)constrain(tankL, 0, 255); o[11] = (uint8_t)constrain(fuelCal, 0, 255); o[12] = (uint8_t)constrain(bright, 0, 255); o[13] = 0;     // v1.5.0: the theme byte stays for the app, always 0 (black-blue)
     o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0) | (appBleOn ? 128 : 0));
     o[15] = dashMain; for (int i = 0; i < 6; i++) o[16 + i] = slots[i];
     mP32(o, 22, monRaw); uint8_t kn = klIdN > 10 ? 10 : klIdN; o[26] = kn; memset(o + 27, 0, 10); memcpy(o + 27, klId, kn); m = 37;
@@ -3706,7 +3704,7 @@ static void tapCodes(int x, int y, bool first) {
 }
 
 // ---------- setup ----------
-static const int SU_Y0 = 64, SU_H = 27, SU_N = 4;
+static const int SU_Y0 = 32, SU_H = 35, SU_N = 4;           // v1.5.0: no theme cards: the 4 rows fill 32..172 (the chips start at 177)
 static void rowLabel(int y, int h, StrId mainL, StrId sub, bool hasSub) {
   hl(9, y + h - 1, 302, T.sep);
   int o = (h - 28) / 2;                                              // rows taller than 28 px keep their text centred
@@ -3726,17 +3724,8 @@ static void setupRow(int i) {
     case 3: rowLabel(y, SU_H, S_FLIP, S_FLIPD, true); chipId(S_NORMAL, 164, y + 4, 70, SU_H - 9, !flipScr); chipId(S_FLIPPED, 238, y + 4, 73, SU_H - 9, flipScr); break;
   }
 }
-static void themeCard(int i) {
-  int x = 9 + i * 154, y = 32; bool sel = theme == i; const Theme& th = THEMES[i];
-  if (sel) halo(x, y, 148, 28, 9, T.acc, 3);
-  if (sel) rr(x, y, 148, 28, 9, T.panel2, T.acc); else rrG(x, y, 148, 28, 9, TA.panel2, TA.panel, T.line);
-  discA(x + 17, y + 14, 8, c565(th.acc), 71); disc(x + 17, y + 14, 6.4f, c565(th.bg)); disc(x + 17, y + 14, 3.4f, c565(th.acc));
-  lab(i ? S_THRED : S_THBLUE, LB_BTNM, x + 32, y + (thai ? 19 : 18), sel ? T.text : T.dim);
-  lab(sel ? S_SELECTED : S_TAPUSE, LB_TILE, x + 142, y + (thai ? 20 : 17), sel ? T.accL : T.dim, AL_R);
-}
 static void drawSetup() {
   topBar(rpmUi);
-  themeCard(0); themeCard(1);
   for (int i = 0; i < SU_N; i++) setupRow(i);
   chipId(linkMode == 1 ? S_KLINE : S_BUSNAME, 9, 177, 71, 20, false); chipId(S_VEHICLE, 86, 177, 71, 20, false); chipId(S_MORE, 163, 177, 71, 20, false); chipId(S_UPDTITLE, 240, 177, 71, 20, false);
   tabBar(5);
@@ -3775,7 +3764,6 @@ static void stepVal(int& v, int lo, int hi, int dir, int st) { v = constrain(v +
 static void tapSetup(int x, int y, bool first) {
   if (first) {
     if (tabTap(x, y, PG_SETUP)) return;
-    for (int i = 0; i < NTHEME; i++) if (hit(x, y, 9 + i * 154, 32, 148, 28)) { if (theme != i) { applyTheme(i); savePrefs(); } return; }
     if (hit(x, y, 9, 177, 71, 20)) { nav(PG_BUS); return; }
     if (hit(x, y, 86, 177, 71, 20)) { nav(PG_VEH); return; }
     if (hit(x, y, 163, 177, 71, 20)) { nav(PG_SETUP2); return; }
@@ -3801,8 +3789,7 @@ static void tapSetup(int x, int y, bool first) {
 }
 
 // ---------- more settings (setup 2) ----------
-static const int S2_Y0 = 32, S2_H = 27, S2_CY0 = 197, S2_CY1 = 218, S2_CH = 19;
-static uint32_t uprotoAt = 0;
+static const int S2_Y0 = 32, S2_H = 32, S2_N = 5, S2_CY0 = 197, S2_CY1 = 218, S2_CH = 19;     // v1.5.0: 5 rows (no PROTOCOL row) fill 32..192
 struct S2Chip { StrId id; int x, y, w; };
 static const S2Chip S2C_K[4] = {{S_TESTALERT, 9, S2_CY0, 148}, {S_RESETPK, 163, S2_CY0, 148}, {S_COLORFUL, 9, S2_CY1, 148}, {S_DEMO, 163, S2_CY1, 148}};     // K-line mode: no CRP sensor
 static const S2Chip S2C_C[5] = {{S_TESTALERT, 9, S2_CY0, 96}, {S_RESETPK, 112, S2_CY0, 96}, {S_CRPCAL, 215, S2_CY0, 96}, {S_COLORFUL, 9, S2_CY1, 148}, {S_DEMO, 163, S2_CY1, 148}};   // car mode
@@ -3814,17 +3801,11 @@ static void setup2Row(int i) {
     case 2: rowLabel(y, h, S_BRIGHT, S_COUNT, false); snprintf(b, sizeof b, "%d", bright); stepBtns(y, h, b, "%"); break;
     case 3: rowLabel(y, h, S_TANK, S_TANKD, true); snprintf(b, sizeof b, "%d", tankL); stepBtns(y, h, b, "L"); break;
     case 4: rowLabel(y, h, S_FUELCAL, S_FUELCALD, true); snprintf(b, sizeof b, "%d", fuelCal); stepBtns(y, h, b, "%"); break;
-    case 5:
-      if (linkMode == 1) { rowLabel(y, h, S_PROTO, S_COUNT, false); txt(F_UM, "HONDA K-LINE", 237, y + (h >> 1) + 5, T.dim, AL_C); break; }     // no OBD-II bus to pick in the Honda K-line mode
-      rowLabel(y, h, S_PROTO, S_BUSPROTOD, true);
-      chipS("-", 164, y + 4, 30, h - 9, false); chipS("+", 281, y + 4, 30, h - 9, false);
-      if (userProto == 0) lab(S_AUTO, LB_BTNM, 237, y + (h >> 1) + (thai ? 6 : 5), T.text, AL_C); else txt(F_UM, protoName(userProto), 237, y + (h >> 1) + 5, T.text, AL_C);
-      break;
   }
 }
 static void drawSetup2() {
   subHeader(S_SETUP2, S_COUNT, false);
-  for (int i = 0; i < 6; i++) setup2Row(i);
+  for (int i = 0; i < S2_N; i++) setup2Row(i);
   const S2Chip* cs = linkMode == 1 ? S2C_K : S2C_C; int ncs = linkMode == 1 ? 4 : 5;
   for (int i = 0; i < ncs; i++) chipId(cs[i].id, cs[i].x, cs[i].y, cs[i].w, S2_CH, (cs[i].id == S_COLORFUL && colorful) || (cs[i].id == S_DEMO && demoMode));
 }
@@ -3852,7 +3833,7 @@ static void tapSetup2(int x, int y, bool first) {
       return;
     }
   }
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < S2_N; i++) {
     int ry = S2_Y0 + i * S2_H + 4, rh = S2_H - 9;
     if (y < ry || y >= ry + rh) continue;
     bool minus = hit(x, y, 164, ry, 30, rh), plus = hit(x, y, 281, ry, 30, rh), on = hit(x, y, 164, ry, 70, rh), off = hit(x, y, 238, ry, 73, rh);
@@ -3861,7 +3842,6 @@ static void tapSetup2(int x, int y, bool first) {
     else if (i == 2 && (minus || plus)) { stepVal(bright, 10, 100, plus ? 1 : -1, 10); applyBright(); saveSoon(); }
     else if (i == 3 && (minus || plus)) { stepVal(tankL, 3, 200, plus ? 1 : -1, 1); saveSoon(); }
     else if (i == 4 && (minus || plus)) { stepVal(fuelCal, 70, 130, plus ? 1 : -1, 1); saveSoon(); }
-    else if (i == 5 && first && (minus || plus) && linkMode != 1) { static const uint8_t PL[8] = {0, 3, 4, 5, 6, 7, 8, 9}; int k = 0; for (int q = 0; q < 8; q++) if (PL[q] == userProto) k = q; userProto = PL[(k + (plus ? 1 : 7)) % 8]; uprotoAt = millis(); saveSoon(); }   // automatic, ISO 9141, KWP slow / fast, CAN 11 / 29 bit at 500 / 250 kbit/s
   }
 }
 
@@ -5015,7 +4995,6 @@ void loop() {
     if (lpDirty && (int32_t)(now - lpDirtyAt) > 10000 && (!lpOnce || now - lpAt > 60000u)) { lpOnce = true; lpAt = now; lpSave(); } }
   if (prefsDirty && now - prefsAt > 1500) { prefsDirty = false; savePrefs(); }
   if (pkDirty && now - pkSaved > 60000u) { pkDirty = false; pkSaved = now; savePrefs(); }
-  if (uprotoAt && now - uprotoAt > 1500) { uprotoAt = 0; if (!demoMode) reconnectReq = true; }
   updLoop(now);
 
   static uint32_t tSim = 0, tUI = 0, tGraph = 0; static int lastLs = -1;
