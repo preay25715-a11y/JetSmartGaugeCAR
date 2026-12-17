@@ -11,6 +11,8 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.1: two experimental bench modes on the Bus page: YAMAHA K-LINE (Y-DIS / KWP2000 / listen-only starts tried in turn, the raw bytes on screen, a provisional decode on that page only) and
+//         YAMAHA CAN (listen-only sniffer, 500k / 250k / 1M / 125k, every ID with its bytes). Unverified on a real Yamaha: nothing from them reaches the gauge screens or the app.
 // v1.5.0: the black-red theme is gone (black-blue only, no theme cards on SETUP); the manual bus picker (SETUP 2 PROTOCOL row) is gone: the bus is always found automatically (CAN / K-line).
 // v1.4.9: Honda K-line: table 0x11 empty but the scan found tables with data: the gauge keeps the ECU awake and reads those tables round-robin, live; the K-line page shows the bytes of one table (tap = next table, changed bytes in colour; raw, not decoded).
 // v1.4.8: Honda K-line: when the ECU answers table 0x11 with no data (n=0) the other tables 01..FF are scanned once (at most once a minute) and the K-line page shows which tables have data and the first bytes of the largest one (raw, not decoded).
@@ -51,7 +53,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.0"
+#define FW_VERSION "v1.5.1"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -239,7 +241,7 @@ static volatile uint32_t dataSeq = 0;                // counts new RPM / speed r
 static bool psup[256]; static uint8_t want[256];     // want: 0 no, 1 background, 2 on screen
 static volatile bool wantsDirty = false;             // the PID list of the car is known (or changed): the screen loop makes the want list again
 static uint32_t page[256];
-static volatile uint8_t linkMode = 0;     // 0 = OBD-II over the CAN / K-line modules (v1.3.0), 1 = Honda K-line table protocol on the UART pins (v1.0.13)
+static volatile uint8_t linkMode = 0;     // 0 = OBD-II over the CAN / K-line modules (v1.3.0), 1 = Honda K-line table protocol on the UART pins (v1.0.13), 2 = YAMAHA K-LINE, 3 = YAMAHA CAN (v1.5.1: experimental bench modes, raw bytes on the Bus page only)
 static volatile int linkState = 0;        // 0 demo, 1 searching for a bus / connecting, 2 connected
 static volatile bool mil = false;
 static volatile int dtcCount = 0;
@@ -284,7 +286,7 @@ static int canTxPin() { return canPinSel ? KL_TX : CAN_TX; }
 static int canRxPin() { return canPinSel ? KL_RX : CAN_RX; }
 static volatile bool reconnectReq = false;           // Setup changed the bus / protocol / demo: the link is made again
 static bool lReq = false;                            // v1.4.6: a background learning request is on the bus (its silence says nothing about the link: no fast-timing / direct-request bookkeeping)
-static void klOpen(); static void klClose();
+static void klOpen(uint32_t baud = 10400); static void klClose();
 static uint8_t pidLen(uint8_t id);
 static inline int wh(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 static void wHex(String& o, const uint8_t* p, int n) { static const char* H = "0123456789ABCDEF"; for (int i = 0; i < n; i++) { o += H[p[i] >> 4]; o += H[p[i] & 15]; } o += '\r'; }
@@ -1116,14 +1118,16 @@ static bool klUp = false;
 struct KlLive { int rpm, spd, ect, iat, map; float tps, batt, inj, ign; bool injOk, ignOk; };
 static bool mfbActive();
 static bool klAbort() { return linkMode != 1 || demoMode || reconnectReq || mfbActive() || Serial.available() > 0; }       // the Jet Honda APP wants the line (or its first bytes are waiting): the gauge steps back
-static void klOpen() { if (!klUp) { Serial2.begin(10400, SERIAL_8N1, KL_RX, KL_TX); klUp = true; } while (Serial2.available()) Serial2.read(); }
+static uint32_t klBaud = 10400;                                      // v1.5.1: the speed the UART was opened at (the YAMAHA K-LINE mode may try 9600; everything else is 10400 as before)
+static void klOpen(uint32_t baud) { if (!klUp || klBaud != baud) { if (klUp) Serial2.end(); Serial2.begin(baud, SERIAL_8N1, KL_RX, KL_TX); klUp = true; klBaud = baud; } while (Serial2.available()) Serial2.read(); }
 static void klClose() { if (klUp) { Serial2.end(); klUp = false; } pinMode(KL_TX, OUTPUT); digitalWrite(KL_TX, HIGH); }     // the TX pin rests high: a floating pin must not pull the K line down
-static void klWake() {                                               // K line low for 70 ms, then high for 130 ms: the ECU starts to listen
+static void klWake(uint16_t lo = 70, uint16_t hi = 130, uint32_t baud = 10400, bool (*ab)() = nullptr) {   // K line low for 70 ms, then high for 130 ms: the ECU starts to listen (v1.5.1: YAMAHA K-LINE 25 / 25 ms; ab: no pulse once it says stop)
   klClose();
   pinMode(KL_TX, OUTPUT); digitalWrite(KL_TX, HIGH); vTaskDelay(5);
-  digitalWrite(KL_TX, LOW); vTaskDelay(70);
-  digitalWrite(KL_TX, HIGH); vTaskDelay(130);
-  klOpen();
+  if (ab && ab()) return;
+  digitalWrite(KL_TX, LOW); vTaskDelay(lo);
+  digitalWrite(KL_TX, HIGH); vTaskDelay(hi);
+  klOpen(baud);
 }
 // one request: frame = type, length (whole frame), data, checksum (the frame adds up to 0). Returns the reply length (0 = no usable answer), the reply in r.
 // A single-wire board repeats every byte we send: that echo is recognised by itself (the reply type never equals the request type) and skipped.
@@ -1472,6 +1476,201 @@ static void klRun() {                                                // obdTask:
   klClose(); klSt = 0; klVwOn = false;
 }
 
+// ---------- v1.5.1: YAMAHA K-LINE (experimental): Y-DIS / KWP2000 / listen-only starts, the raw bytes on the Bus page ----------
+// No verified Yamaha documentation exists: the gauge tries the starts hobbyists describe (Mio GT 115 Y-DIS: fast init 25 / 25 ms, 12 len cmd .. sum; plain ISO 14230 KWP2000;
+// a wake pulse and listen) and shows every byte it gets. Nothing reaches pv[] / psup[] / the app frames: the decode below the bytes is drawn on that page only, as a guess.
+enum { Y_IDLE, Y_WAKE, Y_TX, Y_OK, Y_NOANS, Y_BADCK, Y_NEG, Y_BYTES, Y_OTHER, Y_LISTEN, Y_HEARD, Y_LOST, Y_APP, Y_DEMO };
+static volatile uint8_t yCombo = 0, yCur = 0;                        // start variant + speed: 0..2 = V1 / V2 / V3 at 10400, 3..5 the same at 9600 (yCur: the one of the attempt on screen)
+static volatile bool yPin = false;                                   // the owner pinned the variant (else the next one after every failed attempt)
+static volatile uint8_t ySt = Y_IDLE, yStep = 0, yStage = 0, yNeg = 0; // status / 0 init, 1 live, 2 DTC / 0 -, 1 wake, 2 init, 3 live / the code of a 7F answer
+static volatile uint32_t yAtt = 0, yOkN = 0; static volatile uint16_t yRate = 0;
+static uint8_t yTx[20], yRx[24], yRxP[24], yLive[20], yDtc[16]; static volatile uint8_t yTxN = 0, yRxN = 0, yRxPN = 0, yLiveN = 0, yDtcN = 0;
+static volatile bool yDtcHad = false;
+static void yKReset() { ySt = Y_IDLE; yStep = 0; yStage = 0; yNeg = 0; yAtt = 0; yOkN = 0; yRate = 0; yTxN = 0; yRxN = 0; yRxPN = 0; yLiveN = 0; yDtcN = 0; yDtcHad = false; }
+static bool yAppWire() { return mfbSeen && (uint32_t)(millis() - mfbAt) < mfbHold; }          // the Jet Honda APP used the K wire (PING / WAKE / SENSE / TXRX) lately: the gauge keeps off it
+static bool yAbort() { return linkMode != 2 || demoMode || reconnectReq || yAppWire(); }
+static void yNoReq() {                                               // the code / freeze / ECU pages: nothing on this link (they ask only when linked; never, here)
+  int q = req; req = 0;
+  if (q == 1 || q == 2) { codeState = 4; codeVer = codeVer + 1; } else if (q == 3) { frzState = 3; frzVer = frzVer + 1; } else if (q == 4) ecuInfoVer = ecuInfoVer + 1;
+}
+static int yFrameLen(const uint8_t* b, int n, bool kwp) {            // the length of the frame at b (0 = not known yet / not a frame start)
+  if (!kwp) return (b[0] == 0x80 && n >= 2) ? 2 + b[1] : 0;           // Y-DIS: 80 len cmd data.. sum (len = the bytes after it)
+  if ((b[0] & 0xC0) != 0x80 && (b[0] & 0xC0) != 0xC0) return 0;       // KWP2000 with addresses: fmt tgt src [len] data.. sum
+  int L = b[0] & 0x3F; if (L) return 3 + L + 1;
+  return n >= 4 ? 4 + b[3] + 1 : 0;
+}
+// one frame out, the answer in: the board's echo of our bytes is skipped, the bytes are collected until a whole frame (by its header) or 30 ms of silence or tmo without a byte
+static int yXfer(const uint8_t* f, int fn, uint32_t tmo, bool kwp, uint8_t* r, int cap) {
+  if (fn > (int)sizeof yTx) fn = sizeof yTx;
+  memcpy(yTx, f, fn); yTxN = (uint8_t)fn;
+  while (Serial2.available()) Serial2.read();
+  Serial2.write(f, fn);
+  uint8_t b[64]; int k = 0, off = -1; uint32_t t0 = millis(), tl = t0;
+  for (;;) {
+    bool got = false;
+    while (Serial2.available() && k < (int)sizeof b) { b[k++] = (uint8_t)Serial2.read(); got = true; }
+    uint32_t now = millis(); if (got) tl = now;
+    if (off < 0 && k >= 1) { if (b[0] != f[0]) off = 0; else if (k >= fn) off = memcmp(b, f, fn) ? 0 : fn; }
+    if (off >= 0 && k > off) { int L = yFrameLen(b + off, k - off, kwp); if (L && k - off >= L) break; }
+    if (k > (off < 0 ? 0 : off) && now - tl >= 30) break;           // bytes came, then silence
+    if (yAbort() || now - t0 >= tmo + (uint32_t)fn * 2 || k >= (int)sizeof b) break;
+    if (!got) vTaskDelay(1);
+  }
+  if (off < 0) off = 0;                                              // a part of our echo only (or an answer that starts like it): shown as it is
+  int n = k - off; if (n > cap) n = cap;
+  memcpy(r, b + off, n);
+  if (yAbort()) return 0;                                            // cut short by a stop: not shown as an answer
+  if (n) { memcpy(yRxP, yRx, sizeof yRx); yRxPN = yRxN; memcpy(yRx, r, n > (int)sizeof yRx ? sizeof yRx : n); yRxN = (uint8_t)(n > (int)sizeof yRx ? sizeof yRx : n); }
+  return n;
+}
+// the answer of yXfer: Y_OK (*d / *dn = the data after the command byte), Y_NOANS, Y_BADCK, Y_NEG, Y_OTHER (a frame, another command), Y_BYTES (no frame)
+static uint8_t yCheck(const uint8_t* r, int n, bool kwp, uint8_t want, const uint8_t** d, int* dn) {
+  if (!n) return Y_NOANS;
+  int L = yFrameLen(r, n, kwp); if (!L || L > n || L < (kwp ? 5 : 4)) return Y_BYTES;
+  uint8_t s = 0; for (int i = 0; i < L - 1; i++) s = (uint8_t)(s + r[i]);
+  if (s != r[L - 1]) return Y_BADCK;
+  int h = kwp ? ((r[0] & 0x3F) ? 3 : 4) : 2;
+  if (r[h] == 0x7F) { yNeg = L - 1 > h + 2 ? r[h + 2] : L - 1 > h + 1 ? r[h + 1] : 0; return Y_NEG; }    // 7F sid code (KWP) / 7F code (Y-DIS)
+  if (r[h] != want) return Y_OTHER;
+  *d = r + h + 1; *dn = L - 1 - (h + 1); return Y_OK;
+}
+static int yMake(uint8_t* f, bool kwp, const uint8_t* d, int dn) {   // Y-DIS 12 len data.. sum / KWP2000 (C0 | n) 33 F1 data.. sum
+  int n = 0;
+  if (kwp) { f[n++] = (uint8_t)(0xC0 | dn); f[n++] = 0x33; f[n++] = 0xF1; } else { f[n++] = 0x12; f[n++] = (uint8_t)(dn + 1); }
+  memcpy(f + n, d, dn); n += dn;
+  uint8_t s = 0; for (int i = 0; i < n; i++) s = (uint8_t)(s + f[i]);
+  f[n++] = s; return n;
+}
+static void yWait(uint32_t ms) { uint32_t t0 = millis(); while (millis() - t0 < ms && !yAbort()) vTaskDelay(5); }
+static void yAttempt() {                                             // one wake + start; when the ECU answers: the live request every ~120 ms until 3 in a row are missing
+  uint8_t c = yCombo % 6, v = c % 3; uint32_t baud = c < 3 ? 10400 : 9600; bool kwp = v == 1;
+  yCur = c; yAtt = yAtt + 1; yStep = 0; yStage = 1; ySt = Y_WAKE;
+  klWake(25, 25, baud, yAbort);                                      // ISO 14230 fast init timing (Y-DIS uses the same)
+  if (yAbort()) return;
+  uint8_t r[40], f[12]; const uint8_t* d = nullptr; int dn = 0;
+  if (v == 2) {                                                      // V3: listen only, 2 s, nothing sent
+    yStage = 2; ySt = Y_LISTEN; yTxN = 0;
+    uint8_t b[24]; int k = 0; uint32_t t0 = millis();
+    while (millis() - t0 < 2000 && !yAbort()) { bool got = false; while (Serial2.available() && k < (int)sizeof b) { b[k++] = (uint8_t)Serial2.read(); got = true; } if (!got) vTaskDelay(1); }
+    if (k) { memcpy(yRxP, yRx, sizeof yRx); yRxPN = yRxN; memcpy(yRx, b, k); yRxN = (uint8_t)k; }
+    if (!yAbort()) ySt = k ? Y_HEARD : Y_NOANS;
+    if (!yPin && !yAbort()) yCombo = (uint8_t)((c + 1) % 6);
+    return;
+  }
+  yStage = 2; ySt = Y_TX;
+  static const uint8_t INIT[1] = {0x81};
+  int fn = yMake(f, kwp, INIT, 1), n = yXfer(f, fn, 1200, kwp, r, sizeof r);
+  if (yAbort()) return;
+  uint8_t st = yCheck(r, n, kwp, 0xC1, &d, &dn); ySt = st;
+  if (st != Y_OK) { if (!yPin) yCombo = (uint8_t)((c + 1) % 6); return; }
+  yOkN = yOkN + 1; yStage = 3;
+  if (!kwp) {                                                        // Y-DIS: the stored codes once, raw (13 = read DTC)
+    static const uint8_t DTC[1] = {0x13};
+    vTaskDelay(30); if (yAbort()) return;
+    yStep = 2; fn = yMake(f, false, DTC, 1); n = yXfer(f, fn, 600, false, r, sizeof r);
+    if (yAbort()) return;
+    int m = n > (int)sizeof yDtc ? (int)sizeof yDtc : n; memcpy(yDtc, r, m); yDtcN = (uint8_t)m; yDtcHad = true;
+    ySt = n ? yCheck(r, n, false, 0x53, &d, &dn) : (uint8_t)Y_NOANS;
+  }
+  static const uint8_t LV1[1] = {0x21}, LV2[2] = {0x21, 0x01};
+  int miss = 0; uint16_t rn = 0; uint32_t tR = millis();
+  while (!yAbort() && yCombo % 6 == c) {                             // (a tap on the variant chip ends the session)
+    uint32_t t0 = millis(); yStep = 1;
+    fn = kwp ? yMake(f, true, LV2, 2) : yMake(f, false, LV1, 1); n = yXfer(f, fn, 400, kwp, r, sizeof r);
+    if (yAbort()) return;
+    st = yCheck(r, n, kwp, 0x61, &d, &dn);
+    if (st == Y_OK) {
+      miss = 0; yOkN = yOkN + 1; rn++; ySt = Y_OK;
+      if (!kwp) { int m = dn > (int)sizeof yLive ? (int)sizeof yLive : dn; memcpy(yLive, d, m); yLiveN = (uint8_t)m; }   // the provisional decode reads these (on the Bus page only)
+    } else { ySt = st; if (++miss >= 3) { ySt = Y_LOST; break; } }
+    uint32_t now = millis(); if (now - tR >= 1000) { yRate = rn; rn = 0; tR = now; }
+    uint32_t el = millis() - t0; if (el < 120) yWait(120 - el);
+  }
+  yRate = 0;
+}
+static void yamahaRun() {                                            // obdTask: the whole link while the YAMAHA K-LINE mode is on
+  linkDown(); reconnectReq = false; linkState = 1; yStage = 0; ySt = Y_IDLE; bool dm = false;
+  while (linkMode == 2 && !reconnectReq) {
+    if (req) yNoReq();
+    if (listenWant) listenSt = 4;                                    // the CAN listen page has nothing to listen to here
+    if (demoMode) { if (!dm) klClose(); dm = true; linkState = 0; ySt = Y_DEMO; yStage = 0; vTaskDelay(5); continue; }     // DEMO: no pulses on the K line (the UART is closed once)
+    dm = false; linkState = 1;
+    if (yAppWire()) { ySt = Y_APP; yStage = 0; vTaskDelay(5); continue; }   // the app has the wire: hands off (its WAKE / TXRX run in mfbTask; klOpen() puts the UART back to 10400 if this mode left it at 9600)
+    yAttempt();
+    yStage = 0;
+    yWait(1500);                                                     // never hammer the ECU: 1.5 s between attempts
+  }
+  klClose(); yStage = 0; yRate = 0;
+}
+
+// ---------- v1.5.1: YAMAHA CAN: listen only (no ACK, nothing sent), every ID with its latest bytes ----------
+struct YCan { uint32_t id, cnt, tChg; uint8_t ext, dlc, chg, d[8]; uint16_t rate, rc; };
+static const int YC_MAX = 32;
+static YCan yC[YC_MAX]; static volatile uint8_t yCN = 0;            // the IDs in the order they came (the page sorts them)
+static volatile uint8_t yCRate = 0, yCPg = 0, yCSt = 0;              // bit rate 0 500k, 1 250k, 2 1M, 3 125k / table page / 0 starting, 1 frames, 2 no frames, 3 driver failed, 4 DEMO
+static volatile bool yCClr = false; static volatile uint16_t yCFps = 0; static volatile uint32_t yCDrop = 0, yCLast = 0, yCTot = 0;
+static const char* const YC_RN[4] = {"500k", "250k", "1M", "125k"};
+static void yCReset() { yCN = 0; yCPg = 0; yCSt = 0; yCClr = false; yCFps = 0; yCDrop = 0; yCTot = 0; yCLast = millis(); }
+static bool yCanStart(uint8_t rate) {                                // the CAN module's pins (canPinSel as on OBD-II), LISTEN ONLY: the controller never acknowledges and never sends
+  canStop();
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)canTxPin(), (gpio_num_t)canRxPin(), TWAI_MODE_LISTEN_ONLY);
+  g.tx_queue_len = 0; g.rx_queue_len = 48;
+  twai_timing_config_t t500 = TWAI_TIMING_CONFIG_500KBITS(), t250 = TWAI_TIMING_CONFIG_250KBITS(), t1m = TWAI_TIMING_CONFIG_1MBITS(), t125 = TWAI_TIMING_CONFIG_125KBITS();
+  const twai_timing_config_t* t = rate == 1 ? &t250 : rate == 2 ? &t1m : rate == 3 ? &t125 : &t500;
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  canTxUsed = canTxPin(); canRxUsed = canRxPin();
+  if (twai_driver_install(&g, t, &f) != ESP_OK) { canTxUsed = canRxUsed = -1; return false; }
+  if (twai_start() != ESP_OK) { twai_driver_uninstall(); canPinsIdle(); return false; }
+  canUp = true; canExt = false; return true;
+}
+static void yCanPut(const twai_message_t& m, uint32_t now) {
+  uint8_t ext = m.extd ? 1 : 0, dl = m.data_length_code > 8 ? 8 : m.data_length_code; int i = 0, n = yCN;
+  while (i < n && !(yC[i].id == m.identifier && yC[i].ext == ext)) i++;
+  if (i == n) {
+    if (n >= YC_MAX) { yCDrop = yCDrop + 1; return; }
+    YCan& e = yC[i]; memset(&e, 0, sizeof e); e.id = m.identifier; e.ext = ext; e.dlc = dl; if (!m.rtr) memcpy(e.d, m.data, dl); e.cnt = 1; e.rc = 1; e.tChg = now;
+    yCN = (uint8_t)(n + 1); return;
+  }
+  YCan& e = yC[i]; uint8_t c = 0;
+  if (!m.rtr) { for (int j = 0; j < 8; j++) { uint8_t v = j < dl ? m.data[j] : 0; if (v != e.d[j]) c |= (uint8_t)(1 << j); e.d[j] = v; } }
+  if (c) { e.chg = c; e.tChg = now; }
+  e.dlc = dl; e.cnt++; e.rc++;
+}
+static void yamahaCanRun() {                                         // obdTask: the whole link while the YAMAHA CAN mode is on
+  linkDown(); reconnectReq = false; linkState = 1;
+  bool on = false; uint8_t rate = 0xFF; uint32_t tW = millis(), tTry = 0; uint16_t fr = 0; uint8_t burst = 0;
+  while (linkMode == 3 && !reconnectReq) {
+    if (req) yNoReq();
+    if (listenWant) listenSt = 4;
+    uint32_t now = millis();
+    if (demoMode) { if (on) { canStop(); on = false; } rate = 0xFF; linkState = 0; yCSt = 4; vTaskDelay(5); continue; }
+    linkState = 1;
+    if (yCClr) { yCClr = false; yCN = 0; yCPg = 0; yCDrop = 0; }
+    if (!on || rate != yCRate) {
+      if (on && rate != yCRate) { yCN = 0; yCPg = 0; yCDrop = 0; }   // another bit rate: the old table means nothing
+      if (on) { canStop(); on = false; }
+      if (tTry && now - tTry < 500) { vTaskDelay(5); continue; }
+      rate = yCRate; tTry = now; yCSt = 0; yCLast = now; tW = now; fr = 0;
+      on = yCanStart(rate);
+      if (!on) { yCSt = 3; continue; }
+      tTry = 0;
+    }
+    twai_message_t m; esp_err_t e = twai_receive(&m, pdMS_TO_TICKS(5));
+    now = millis();
+    if (linkMode != 3 || reconnectReq) break;                         // (a frame that came with the stop: the table was reset for the next mode)
+    if (e == ESP_OK) { yCanPut(m, now); fr++; yCTot = yCTot + 1; yCLast = now; yCSt = 1; if (++burst >= 64) { burst = 0; vTaskDelay(1); } }   // a busy bus: a 1 ms breath every 64 frames (the queue holds 48)
+    else if (e != ESP_ERR_TIMEOUT) vTaskDelay(1);
+    if (now - tW >= 1000) {
+      tW = now; yCFps = fr; fr = 0;
+      for (int i = 0; i < yCN; i++) { yC[i].rate = yC[i].rc; yC[i].rc = 0; }
+      twai_status_info_t s;
+      if (twai_get_status_info(&s) == ESP_OK && s.state != TWAI_STATE_RUNNING) { canStop(); on = false; }    // stopped / bus-off: started again (twai_start of a fresh driver)
+    }
+    if (now - yCLast >= 3000) yCSt = 2;                               // 3 s without a frame: wiring or bit rate
+  }
+  canStop(); yCFps = 0;
+}
+
 static void detectVehicle() {
   uint8_t b[9]; int n = 0;
   ecuHybrid = psup[0x5B]; ecuDieselKnown = false; ecuDiesel = false;
@@ -1528,6 +1727,8 @@ void obdTask(void*) {
   int rrFg = 0, rrBg = 0, fails = 0, iter = 0; uint32_t lastMil = 0;
   for (;;) {
     if (linkMode == 1) { klRun(); continue; }                       // Honda K-line board: the table protocol
+    if (linkMode == 2) { yamahaRun(); continue; }                   // v1.5.1: YAMAHA K-LINE (experimental, raw bytes on the Bus page only)
+    if (linkMode == 3) { yamahaCanRun(); continue; }                // v1.5.1: YAMAHA CAN (listen only)
     if (demoMode) { linkDown(); linkState = 0; vTaskDelay(200); continue; }
     if (reconnectReq) { reconnectReq = false; linkDown(); }
     if (!linkIsUp()) {
@@ -2359,7 +2560,8 @@ static void loadPrefs() {
 #else
   invScreen = prefs.getBool("inv", false);
 #endif
-  linkMode = prefs.getUChar("lmode", 0) == 1 ? 1 : 0; canPinSel = prefs.getUChar("canpin", 0) == 1 ? 1 : 0;
+  { uint8_t lm = prefs.getUChar("lmode", 0); linkMode = lm <= 3 ? lm : 0; } canPinSel = prefs.getUChar("canpin", 0) == 1 ? 1 : 0;     // v1.5.1: 2 / 3 = the YAMAHA K-LINE / CAN modes
+  if (linkMode == 2) canPinSel = 0;                          // (the K-line board sits on the CN1 pins)
   vehModel = prefs.getInt("veh", -1); lastProto = prefs.getInt("proto", 0); userProto = 0; unitL100 = prefs.getBool("unitl", false); slotsCustom = prefs.getBool("slc", false);
   flipScr = prefs.getBool("flip", false); autoBike = prefs.getBool("abike", false); autoModel = prefs.getInt("amodel", -1);
   nvmap = prefs.getInt("nvmap", 0); if (nvmap < 0 || nvmap > 8 || prefs.getBytes("vmap", vmap, sizeof vmap) != sizeof vmap) nvmap = 0;
@@ -3028,7 +3230,7 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
   }
   if (type == MFB_INFO) {                                             // link, settings, the six dash tiles, vehicle, ECU info, readiness monitors
     uint8_t* o = mfbO; int m = 0; char b[32]; int em = effModel();
-    o[0] = 1; o[1] = linkMode; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (appConn ? 64 : 0) | (monValid ? 128 : 0));
+    o[0] = 1; o[1] = linkMode == 1 ? 1 : 0; o[2] = (uint8_t)((linkState == 2 ? 1 : 0) | (demoMode ? 2 : 0) | (vehDiesel() ? 4 : 0) | (vehHybrid() ? 8 : 0) | (vehBike() ? 16 : 0) | (mil ? 32 : 0) | (appConn ? 64 : 0) | (monValid ? 128 : 0));
     o[3] = (uint8_t)protoNum; o[4] = (uint8_t)constrain((int)dtcCount, 0, 255); o[5] = (uint8_t)codeState;
     mP16(o, 6, em >= 0 ? em : 65535); mP16(o, 8, shiftRpm); o[10] = (uint8_t)constrain(tankL, 0, 255); o[11] = (uint8_t)constrain(fuelCal, 0, 255); o[12] = (uint8_t)constrain(bright, 0, 255); o[13] = 0;     // v1.5.0: the theme byte stays for the app, always 0 (black-blue)
     o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0) | (appBleOn ? 128 : 0));
@@ -3939,10 +4141,12 @@ static void tapCrpCalib(int x, int y, bool first) {
 
 // ---------- bus page (v1.3.0) ----------
 static void linkModeSet(uint8_t m) {                                 // OBD-II over the CAN / K-line modules <-> Honda K-line table protocol (the K-line modules sit on the CN1 pins: the CAN pin choice goes back to its own pads)
+  if (m > 3) m = 0;
   if (m == linkMode) return;
-  if (m == 1) canPinSel = 0;
+  if (m == 1 || m == 2) canPinSel = 0;                             // v1.5.1: YAMAHA K-LINE uses the same K-line board on the CN1 pins; YAMAHA CAN keeps the owner's CAN pin choice
   linkMode = m; if (dashMain >= dashN()) dashMain = 0;
   carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klLastN = -2; klScanReset(); klVwReset(); klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
+  yKReset(); yCReset();                                            // (the drivers / pins: the task that runs the new mode releases the old ones first: linkDown() in klRun / yamahaRun / yamahaCanRun / the OBD-II reconnect)
   if (vehModel < 0) {                                              // no model picked: a K-line link is a Honda bike, OBD-II is whatever the VIN says
     autoModel = -1;
     if (m == 1) { autoBike = true; if (tankL == 44) tankL = 6; if (shiftRpm == 6500) shiftRpm = 8500; }
@@ -4015,8 +4219,126 @@ static void tapKline(int x, int y, bool first) {
   if (hit(x, y, 9, 122, 302, 56)) { klVwSel = (uint8_t)((klVwSel + 1) % c); klVwPg = 0; redraw = true; }   // the live tile: the next table
   else if (hit(x, y, 9, 210, 151, 26)) { klVwPg = klVwPg ^ 1; redraw = true; }                           // the left half of the status tile: page 1 / 2 (bytes 33..)
 }
+// ---------- v1.5.1: the YAMAHA pages (Bus page in the modes 2 / 3): ASCII only, the same back button and "OBD-II" chip as the Honda page ----------
+struct YBox { int x, y, w, h; };
+static const YBox YB_VAR = {9, 30, 70, 20}, YB_PIN = {83, 30, 50, 20}, YB_RATE = {9, 30, 56, 20}, YB_CLR = {69, 30, 56, 20}, YB_HONDA = {175, 30, 64, 20}, YB_OTHER = {243, 30, 68, 20};
+static const YBox YB_BUSYC = {205, 164, 98, 18}, YB_BUSYK = {205, 185, 98, 18};      // Bus page (OBD-II): the two YAMAHA chips in the pins tile, beside the CAN / K-LINE pin rows
+static const YBox YB_CTAB = {9, 80, 302, 126};                       // the CAN table: a tap = next page
+static bool yHit(int x, int y, const YBox& b) { return hit(x, y, b.x, b.y, b.w, b.h); }
+static void yChip(const char* s, const YBox& b, bool on) { chipS(s, b.x, b.y, b.w, b.h, on); }
+static void yHeader(const char* t) {                                 // subHeader with an ASCII title (no new Thai strings)
+  chipBox(9, 4, 64, 20, false); chevron(22, 14, -1, T.text); lab(S_BACK, LB_BTNM, 46, chipBy(4, 20), T.text, AL_C, 44);
+  txt(F_UM, t, 160, 19, T.text, AL_C);                               // (F_UM: the ASCII font every new v1.5.1 text uses)
+  chipId(S_OBD2, 247, 4, 64, 20, false);
+  if (appLinked()) appSyncMark(232.0f, 14.0f);
+}
+static const char* yName(uint8_t c) { static const char* const N[6] = {"V1 10400", "V2 10400", "V3 10400", "V1 9600", "V2 9600", "V3 9600"}; return N[c % 6]; }
+static void yStatus(char* b, size_t n, uint16_t& col) {
+  uint8_t st = ySt, c = yCur % 6, sp = yStep; char e[24];
+  col = st == Y_OK ? T.good : (st == Y_NOANS || st == Y_BADCK || st == Y_NEG || st == Y_LOST) ? T.warn : (st == Y_BYTES || st == Y_OTHER || st == Y_HEARD) ? T.accL : T.dim;
+  if (demoMode || st == Y_DEMO) { snprintf(b, n, "DEMO: K-line idle"); col = T.warn; return; }
+  if (st == Y_APP) { snprintf(b, n, "app has the K-line"); col = T.accL; return; }
+  if (st == Y_IDLE) { snprintf(b, n, "%s: waiting", yName(yCombo)); return; }
+  switch (st) {
+    case Y_WAKE: strcpy(e, "wake"); break; case Y_TX: strcpy(e, "tx"); break; case Y_OK: strcpy(e, "ok"); break; case Y_NOANS: strcpy(e, "no answer"); break;
+    case Y_BADCK: strcpy(e, "bad cksum"); break; case Y_NEG: snprintf(e, sizeof e, "neg 7F %02X", (unsigned)yNeg); break; case Y_BYTES: strcpy(e, "bytes, no frame"); break;
+    case Y_OTHER: strcpy(e, "other frame"); break; case Y_LISTEN: strcpy(e, "listening"); break; case Y_HEARD: strcpy(e, "bytes heard"); break; case Y_LOST: strcpy(e, "lost"); break;
+    default: strcpy(e, "--");
+  }
+  snprintf(b, n, "%s %s: %s", c % 3 == 2 ? "V3" : c % 3 == 1 ? "V2" : "V1", c % 3 == 2 ? "listen" : sp == 1 ? "live" : sp == 2 ? "DTC" : "init", e);
+}
+static void yDecode(const uint8_t* v, int n, char* l1, char* l2, size_t cap) {   // the Mio GT 115 hobby decoder: a guess, drawn on the YAMAHA K-LINE page only (never a gauge value)
+  if (n < 14) { snprintf(l1, cap, "RPM --  TPS --  ECT --  IAT --"); snprintf(l2, cap, "MAP --  BATT --  INJ --  IGN --"); return; }
+  int tps = (int)lroundf(v[2] * 100.0f / 255.0f), bt = v[7], inj = (v[9] << 8) | v[10];
+  snprintf(l1, cap, "RPM %u  TPS %d%%  ECT %d  IAT %d", (unsigned)((v[0] << 8) | v[1]), tps, (int)v[3] - 40, (int)v[4] - 40);
+  snprintf(l2, cap, "MAP %u  BATT %d.%dV  INJ %d.%02dms  IGN %d", (unsigned)v[5], bt / 10, bt % 10, inj / 100, inj % 100, (int)v[11] - 10);
+}
+static void drawYamahaK() {
+  yHeader("YAMAHA K-LINE");
+  char b[64]; uint16_t col;
+  yChip(yName(yCombo), YB_VAR, false); yChip(yPin ? "PIN" : "AUTO", YB_PIN, yPin); yChip("HONDA", YB_HONDA, false); yChip("Y-CAN", YB_OTHER, false);
+  tile(9, 54, 302, 40, 8);
+  yStatus(b, sizeof b, col); txt(F_UM, b, 18, 69, col);
+  { uint8_t sg = yStage; static const char* const SG[3] = {"wake", "init", "live"}; int x = 303;
+    for (int i = 2; i >= 0; i--) { txt(F_UM, SG[i], x, 69, sg == i + 1 ? T.accL : T.dim, AL_R); x -= textW(F_UM, SG[i]) + 7; } }
+  snprintf(b, sizeof b, "try %lu  ok %lu  %u/s", (unsigned long)yAtt, (unsigned long)yOkN, (unsigned)yRate); txt(F_UM, b, 18, 86, T.text);
+  txt(F_UM, "K 27/22", 303, 86, T.dim, AL_R);
+  tile(9, 98, 302, 72, 8);
+  uint8_t tn = yTxN, rn = yRxN, pn = yRxPN, tx[20], rx[24], px[24]; memcpy(tx, yTx, sizeof tx); memcpy(rx, yRx, sizeof rx); memcpy(px, yRxP, sizeof px);
+  tn = tn > 16 ? 16 : tn; rn = rn > 24 ? 24 : rn; pn = pn > 24 ? 24 : pn;
+  { char h[52]; hexBytes(h, sizeof h, tx, tn > 8 ? 8 : tn); snprintf(b, sizeof b, "TX  %s", tn ? h : "--"); txt(F_UM, b, 18, 112, tn ? T.text : T.dim); }
+  snprintf(b, sizeof b, "RX %u", (unsigned)rn); txt(F_UM, b, 303, 112, rn ? T.accL : T.dim, AL_R);
+  for (int i = 0; i < rn; i++) { char h[4]; snprintf(h, sizeof h, "%02X", rx[i]); txt(F_UM, h, 18 + (i % 16) * 17, i < 16 ? 129 : 145, i < pn && px[i] != rx[i] ? T.warn : T.text); }
+  if (!rn) txt(F_UM, "-- (any byte after a wake shows here)", 18, 129, T.dim);
+  { uint8_t dn = yDtcN, dd[16]; memcpy(dd, yDtc, sizeof dd); if (dn > 12) dn = 12; char h[52]; hexBytes(h, sizeof h, dd, dn);
+    snprintf(b, sizeof b, "DTC %s", dn ? h : yDtcHad ? "no answer" : "--"); txt(F_UM, b, 18, 162, dn ? T.text : T.dim); }
+  tile(9, 174, 302, 62, 8);
+  txt(F_UM, "Y? (unverified, Mio GT layout)", 18, 188, T.dim);
+  uint8_t ln = yLiveN, v[20]; memcpy(v, yLive, sizeof v); char b2[64];
+  yDecode(v, ln, b, b2, sizeof b); txt(F_UM, b, 18, 205, T.dim); txt(F_UM, b2, 18, 222, T.dim);
+}
+static void tapYamahaK(int x, int y, bool first) {
+  if (!first) return;
+  if (hitBack(x, y)) { nav(PG_SETUP); return; }
+  if (hit(x, y, 247, 4, 64, 20)) { linkModeSet(0); return; }
+  if (yHit(x, y, YB_HONDA)) { linkModeSet(1); return; }
+  if (yHit(x, y, YB_OTHER)) { linkModeSet(3); return; }
+  if (yHit(x, y, YB_VAR)) { yCombo = (uint8_t)((yCombo + 1) % 6); yPin = true; redraw = true; return; }   // a picked variant stays (pinned) until AUTO
+  if (yHit(x, y, YB_PIN)) { yPin = !yPin; redraw = true; return; }
+}
+static int yCSorted(uint8_t* ord) {                                 // the table in ID order: 11-bit IDs first, then 29-bit, each by number (the task keeps them in arrival order)
+  int n = yCN; if (n > YC_MAX) n = YC_MAX;
+  for (int i = 0; i < n; i++) ord[i] = (uint8_t)i;
+  auto key = [](int i) { return ((uint64_t)yC[i].ext << 32) | yC[i].id; };
+  for (int i = 1; i < n; i++) { uint8_t t = ord[i]; int j = i; while (j > 0 && key(ord[j - 1]) > key(t)) { ord[j] = ord[j - 1]; j--; } ord[j] = t; }
+  return n;
+}
+static void drawYamahaCan() {
+  yHeader("YAMAHA CAN");
+  char b[64]; uint32_t now = millis(); uint8_t rt = yCRate % 4;
+  yChip(YC_RN[rt], YB_RATE, false); yChip("CLEAR", YB_CLR, false); yChip("HONDA", YB_HONDA, false); yChip("Y-K", YB_OTHER, false);
+  int n = yCN; if (n > YC_MAX) n = YC_MAX;
+  int pages = n ? (n + 7) / 8 : 1, pg = yCPg % pages;
+  tile(9, 54, 302, 22, 8);
+  uint32_t dr = yCDrop;
+  if (dr) snprintf(b, sizeof b, "%s  fps %u  ids %d  +%lu", YC_RN[rt], (unsigned)yCFps, n, (unsigned long)(dr > 999 ? 999 : dr)); else snprintf(b, sizeof b, "%s  fps %u  ids %d", YC_RN[rt], (unsigned)yCFps, n);
+  txt(F_UM, b, 18, 69, T.text);
+  snprintf(b, sizeof b, "%d/%d", pg + 1, pages); txt(F_UM, b, 303, 69, T.dim, AL_R);
+  tile(YB_CTAB.x, YB_CTAB.y, YB_CTAB.w, YB_CTAB.h, 8);
+  uint8_t ord[YC_MAX]; n = yCSorted(ord);
+  for (int r = 0; r < 8; r++) {
+    int k = pg * 8 + r; if (k >= n) break;
+    YCan e = yC[ord[k]]; int y = 94 + r * 15;
+    snprintf(b, sizeof b, e.ext ? "%08lX" : "%03lX", (unsigned long)e.id); txt(F_UM, b, 16, y, e.ext ? T.accL : T.text);
+    snprintf(b, sizeof b, "%u", (unsigned)e.dlc); txt(F_UM, b, 66, y, T.dim);
+    bool fresh = now - e.tChg < 1500;
+    for (int j = 0; j < e.dlc && j < 8; j++) { snprintf(b, sizeof b, "%02X", e.d[j]); txt(F_UM, b, 82 + j * 17, y, fresh && (e.chg >> j & 1) ? T.warn : T.text); }
+    if (e.cnt < 1000) snprintf(b, sizeof b, "%lu", (unsigned long)e.cnt); else snprintf(b, sizeof b, "%luk", (unsigned long)(e.cnt / 1000 > 999 ? 999 : e.cnt / 1000));
+    txt(F_UM, b, 262, y, T.dim, AL_R);
+    snprintf(b, sizeof b, "%u", (unsigned)(e.rate > 999 ? 999 : e.rate)); txt(F_UM, b, 303, y, T.text, AL_R);
+  }
+  if (!n) { txt(F_UM, "ID", 16, 94, T.dim); txt(F_UM, "bytes", 82, 94, T.dim); txt(F_UM, "count", 262, 94, T.dim, AL_R); txt(F_UM, "/s", 303, 94, T.dim, AL_R); txt(F_UM, "(no frame yet)", 16, 109, T.dim); }
+  tile(9, 210, 302, 26, 8);
+  uint8_t st = yCSt;
+  if (demoMode || st == 4) txt(F_UM, "DEMO: CAN idle", 160, 227, T.warn, AL_C);
+  else if (st == 3) txt(F_UM, "CAN driver failed (pins?)", 160, 227, T.warn, AL_C);
+  else if (st == 2) txt(F_UM, "no frames: check wiring / bit rate", 160, 227, T.warn, AL_C);
+  else txt(F_UM, "listen only. OBD-II cars: use OBD-II mode", 160, 227, st == 1 ? T.good : T.dim, AL_C);
+}
+static void tapYamahaCan(int x, int y, bool first) {
+  if (!first) return;
+  if (hitBack(x, y)) { nav(PG_SETUP); return; }
+  if (hit(x, y, 247, 4, 64, 20)) { linkModeSet(0); return; }
+  if (yHit(x, y, YB_HONDA)) { linkModeSet(1); return; }
+  if (yHit(x, y, YB_OTHER)) { linkModeSet(2); return; }
+  if (yHit(x, y, YB_RATE)) { yCRate = (uint8_t)((yCRate + 1) % 4); redraw = true; return; }      // 500k -> 250k -> 1M -> 125k: the task starts the driver again
+  if (yHit(x, y, YB_CLR)) { yCClr = true; yCPg = 0; redraw = true; return; }
+  if (yHit(x, y, YB_CTAB)) { int n = yCN, p = n ? (n + 7) / 8 : 1; yCPg = (uint8_t)((yCPg + 1) % p); redraw = true; return; }
+}
 static void drawBus() {                                              // OBD-II over the CAN / K-line modules: what the gauge found and how fast the car answers
   if (linkMode == 1) { drawKline(); return; }
+  if (linkMode == 2) { drawYamahaK(); return; }                      // v1.5.1
+  if (linkMode == 3) { drawYamahaCan(); return; }
   subHeader(S_BUSTITLE, S_COUNT, false);
   char b[40]; bool up = linkState == 2 && !demoMode;
   halo(9, 32, 196, 26, 9, T.acc, 2);
@@ -4038,6 +4360,7 @@ static void drawBus() {                                              // OBD-II o
   chipS(canPinSel ? "CN1 27/22" : "GPIO 17/16", 205, 138, 98, 22, canPinSel != 0);              // where the CAN module is plugged: its own pads (default) or the CN1 plug
   snprintf(b, sizeof b, "CAN     TX %d   RX %d", canTxPin(), canRxPin()); txt(F_UM, b, 18, 178, T.text);
   snprintf(b, sizeof b, "K-LINE  TX %d   RX %d", KL_TX, KL_RX); txt(F_UM, b, 18, 196, canPinSel ? T.dim : T.text);
+  yChip("YAMAHA CAN", YB_BUSYC, false); yChip("YAMAHA K", YB_BUSYK, false);   // v1.5.1: the experimental YAMAHA modes, beside the CAN / K-LINE pin rows
   StrId st = S_KLOKMSG; uint16_t col = T.good;
   if (demoMode) { st = S_DEMO; col = T.warn; } else if (!up) { st = uiNow > 12000 ? S_BUSNONE : S_KLWAIT; col = uiNow > 12000 ? T.warn : T.dim; }
   tile(9, 210, 302, 26, 8);
@@ -4045,9 +4368,13 @@ static void drawBus() {                                              // OBD-II o
 }
 static void tapBus(int x, int y, bool first) {
   if (linkMode == 1) { tapKline(x, y, first); return; }
+  if (linkMode == 2) { tapYamahaK(x, y, first); return; }           // v1.5.1
+  if (linkMode == 3) { tapYamahaCan(x, y, first); return; }
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
   if (hit(x, y, 211, 32, 100, 26)) { linkModeSet(1); return; }
+  if (yHit(x, y, YB_BUSYK)) { linkModeSet(2); return; }
+  if (yHit(x, y, YB_BUSYC)) { linkModeSet(3); return; }
   if (hit(x, y, 205, 138, 98, 22)) {                                  // the other pins: the bus is brought up again on them
     canPinSel = canPinSel ? 0 : 1;
     carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false;
