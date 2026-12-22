@@ -11,6 +11,8 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.3: speed: SPD CAL on SETUP (-10 .. +10 %, to match a GPS) and a filter (one ECU sample at a time: spikes out, the 1 km/h steps smoothed, a standstill reads 0 at once); AFR: a measured lambda first (PID 24, else 34, else 28),
+//         then the O2 voltage (~O2), the commanded lambda (PID 44) only as the last resort, marked CMD and never logged; the measured lambda is filtered per sample and read more often while an AFR is on screen; the log counts new samples only.
 // v1.5.2: the AFR / CRP log is remembered: kept in flash (NVS "afrlog", saved every 90 s while it grows), back after a power cut, no longer wiped by a reconnect / the VIN being read again, only by CLEAR or another vehicle;
 //         the petrol AFR log page is the whole map again (as v1.2.0 .. v1.3.4), the zoom view of v1.3.5 is gone.
 // v1.5.1: two experimental bench modes on the Bus page: YAMAHA K-LINE (Y-DIS / KWP2000 / listen-only starts tried in turn, the raw bytes on screen, a provisional decode on that page only) and
@@ -55,7 +57,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.2"
+#define FW_VERSION "v1.5.3"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -72,6 +74,7 @@ static bool appBleOn = true;                     // the phone link over Bluetoot
 static bool colorful = true;                     // each reading in its own colour, rainbow tacho (off = the old white / blue look)
 enum { D_TRIP = 300, D_AVGS, D_DRIVE, D_PKRPM, D_PKSPD, D_PKCOOL, D_MINB, D_TFUEL, D_ECOAVG, D_ECONOW, D_PKINT, D_MAXB };       // K-line mode: derived readings on the data page (trip, fuel, this drive's peaks)
 static int shiftRpm = 6500, bright = 80, tankL = 44, fuelCal = 100;
+static int spdCal = 1000;                              // v1.5.3: speed factor, % x10 (900 .. 1100): the ECU speed x this = the speed on the gauge (set against a GPS)
 static bool invScreen = false;                   // panel colour polarity (runtime INVON / INVOFF)
 static uint8_t dashMain = 0;                      // dash centre shows 0 speed, 1 CRP volts, 2 AFR
 static uint8_t slots[6] = {0, 1, 2, 3, 4, 5};
@@ -243,6 +246,7 @@ static volatile uint32_t dataSeq = 0;                // counts new RPM / speed r
 static bool psup[256]; static uint8_t want[256];     // want: 0 no, 1 background, 2 on screen
 static volatile bool wantsDirty = false;             // the PID list of the car is known (or changed): the screen loop makes the want list again
 static uint32_t page[256];
+static const uint8_t V_LAM = 0xF2, V_SPD0 = 0xF3;      // v1.5.3: gauge-only readings next to 0xF1 (no OBD-II PIDs): the measured lambda, filtered / the speed exactly as the ECU sent it (pv[0x0D] is the calibrated, filtered one)
 static volatile uint8_t linkMode = 0;     // 0 = OBD-II over the CAN / K-line modules (v1.3.0), 1 = Honda K-line table protocol on the UART pins (v1.0.13), 2 = YAMAHA K-LINE, 3 = YAMAHA CAN (v1.5.1: experimental bench modes, raw bytes on the Bus page only)
 static volatile int linkState = 0;        // 0 demo, 1 searching for a bus / connecting, 2 connected
 static volatile bool mil = false;
@@ -566,7 +570,7 @@ static float getVal(uint8_t pid, bool& ok) {
   uint32_t now = snapOn ? snapNow : millis();
   if (pid == 0x05 && now < testUntil) { ok = true; return 108; }
   if (demoMode) { ok = true; return snapOn ? pvS[pid] : pv[pid]; }
-  ok = (linkState == 2) && (snapOn ? psupS[pid] : psup[pid]) && (now - (snapOn ? pageS[pid] : page[pid]) < ((pid == 0x0C || pid == 0x0D) ? 3000u : 8000u));
+  ok = (linkState == 2) && (snapOn ? psupS[pid] : psup[pid]) && (now - (snapOn ? pageS[pid] : page[pid]) < ((pid == 0x0C || pid == 0x0D || pid == V_SPD0) ? 3000u : 8000u));
   return snapOn ? pvS[pid] : pv[pid];
 }
 
@@ -847,7 +851,7 @@ static uint8_t pidLen(uint8_t id) {                                  // data byt
     case 0x51: case 0x52: case 0x5A: case 0x5B: case 0x5C: case 0x61: case 0x62: return 1;
     case 0x0C: case 0x10: case 0x14: case 0x15: case 0x1F: case 0x21: case 0x22: case 0x23: case 0x31: case 0x32: case 0x3C: case 0x3E:
     case 0x42: case 0x43: case 0x44: case 0x4D: case 0x4E: case 0x59: case 0x5D: case 0x5E: case 0x63: return 2;
-    case 0x24: case 0x34: return 4;
+    case 0x24: case 0x28: case 0x34: return 4;
   }
   return 0;
 }
@@ -855,7 +859,7 @@ static void notePidFail(uint8_t pid) {
   bool known = page[pid] != 0;                                      // it has answered before
   if (pfail[pid] < 3) pfail[pid]++;
   if (known) { if (pfail[pid] >= 3) pskip[pid] = iterNow + (pid == 0x0D && protoNum < 6 ? 12 : 30); }          // 3 misses in a row: leave it alone for 30 rounds (speed on the K-line: 12, it is the PID people watch)
-  else { pskip[pid] = iterNow + (30u << pback[pid]); if (pback[pid] < 3) pback[pid]++; }                       // the car lists it but never answered (a sloppy support list): the first miss counts, and the pause doubles every time (30, 60, 120, 240 rounds)
+  else { pskip[pid] = iterNow + (30u << pback[pid]); if (pback[pid] < 3) pback[pid]++; if (pid == 0x24 || pid == 0x34 || pid == 0x28) wantsDirty = true; }                       // the car lists it but never answered (a sloppy support list): the first miss counts, and the pause doubles every time (30, 60, 120, 240 rounds)
 }
 static bool spdAsk() { return psup[0x0D] && (int32_t)(iterNow - pskip[0x0D]) >= 0; }     // vehicle speed is asked only when the car lists it (a bike / scooter ECU often does not): asking for a PID that is never answered costs a time-out every round on the K-line and starves the other PIDs on CAN
 static void noteRpm() {
@@ -871,7 +875,45 @@ static bool plausible(uint8_t pid, float v) {                        // "not ava
   }
   return true;
 }
-static void storePid(uint8_t pid, const uint8_t* b, int n, uint32_t t) { float v = decodePid(pid, b, n); if (plausible(pid, v)) { pv[pid] = v; page[pid] = t; if (pid == 0x0C || pid == 0x0D) dataSeq = dataSeq + 1; } }
+// ---- v1.5.3: speed and lambda are filtered here, once per reading from the car (OBD task only), so every screen, the trip, the log and the app get the same value ----
+struct Flt { float a, b, f; uint32_t t; bool on; };                 // the last two raw readings, the filtered value, time of the last reading
+static void fltStep(Flt& s, float x, uint32_t t, float tau, float lo, float hi, float fast) {
+  uint32_t dt = t - s.t; s.t = t;
+  if (!s.on || dt > 3000) { s.a = s.b = s.f = x; s.on = true; return; }                       // the first reading, or a gap: start again from it
+  float m = dt < 400 ? fmaxf(fminf(s.a, s.b), fminf(fmaxf(s.a, s.b), x)) : x;                 // the middle one of the last three: a single wild reading never shows (slow K-line: old readings say nothing about this one)
+  s.a = s.b; s.b = x;
+  float e = m - s.f, k = dt / (dt + tau), q = fminf(1, (fabsf(e) - lo) / (hi - lo));           // k comes from the time between the readings (the same steadiness on a fast and a slow bus);
+  if (q > 0) k = fmaxf(k, k + (fast - k) * q);                                                // a difference beyond the noise (lo .. hi) is a real change: followed quickly
+  s.f += k * e;                                                                               // (never past the readings: no overshoot)
+}
+static float spdFeed(float v, uint32_t t) {                         // the ECU speed -> calibrated, smooth speed
+  static Flt s;
+  if (v == 0 && s.b == 0) { s.a = s.f = 0; }                        // two zeros in a row: standing, at once
+  fltStep(s, v, t, 450, 1.5f, 4, 0.7f);
+  pv[V_SPD0] = v; page[V_SPD0] = t; psup[V_SPD0] = true;
+  return s.f * spdCal / 1000.0f;
+}
+static const uint8_t WBP[3] = {0x24, 0x34, 0x28};                   // PIDs that measure lambda, best first: B1S1 ratio + voltage, B1S1 ratio + current, B2S1. (0x25 sits behind the catalyst: not the mixture)
+static uint8_t lamPid() { for (uint8_t p : WBP) if (psup[p] && (page[p] || !pback[p])) return p; return 0; }     // the one this car gives (listed, and not found silent)
+static void lamFeed(uint8_t pid, float l, uint32_t t) {
+  static Flt s; static uint8_t src = 0;
+  if (!(l > 0.4f && l < 1.9999f)) return;                           // sensor cold / not available
+  if (pid != src) {
+    if (s.on && t - s.t <= 3000) for (uint8_t p : WBP) { if (p == src) return; if (p == pid) break; }         // a better one is alive
+    src = pid; s.on = false;
+  }
+  fltStep(s, l, t, 350, 0.025f, 0.05f, 0.6f);
+  if (!psup[V_LAM]) wantsDirty = true;
+  pv[V_LAM] = s.f; page[V_LAM] = t; psup[V_LAM] = true;
+}
+static void putVal(uint8_t pid, float v, uint32_t t) {
+  if (!plausible(pid, v)) return;
+  pv[pid] = pid == 0x0D ? spdFeed(v, t) : v; page[pid] = t; if (pid == 0x0C || pid == 0x0D) dataSeq = dataSeq + 1;
+}
+static void storePid(uint8_t pid, const uint8_t* b, int n, uint32_t t) {
+  putVal(pid, decodePid(pid, b, n), t);
+  if (n >= 2 && (pid == 0x24 || pid == 0x34 || pid == 0x28)) lamFeed(pid, (b[0] * 256 + b[1]) / 32768.0f, t);
+}
 static int queryMulti(const uint8_t* ids, int cnt, uint8_t* got) {  // one request for several PIDs; got[i] = 1 when ids[i] was decoded; returns how many
   char cmd[24]; int k = snprintf(cmd, sizeof cmd, "01");
   for (int i = 0; i < cnt; i++) k += snprintf(cmd + k, sizeof cmd - k, "%02X", ids[i]);
@@ -1178,12 +1220,11 @@ static bool klDecode(const uint8_t* v, int n, KlLive& o) {           // table 0x
   o.ignOk = n >= 17; o.ign = o.ignOk ? v[16] / 2.0f - 64.0f : 0;
   return true;
 }
-static void klPut(uint8_t pid, float v, uint32_t t) { if (plausible(pid, v)) { pv[pid] = v; page[pid] = t; if (pid == 0x0C || pid == 0x0D) dataSeq = dataSeq + 1; } }
 static void klStore(const KlLive& o) {                               // the gauge's own PIDs: the same screens as on an OBD-II car
   uint32_t t = millis();
-  klPut(0x0C, (float)o.rpm, t); klPut(0x0D, (float)o.spd, t); klPut(0x05, (float)o.ect, t); klPut(0x0F, (float)o.iat, t);
-  klPut(0x0B, (float)o.map, t); klPut(0x11, fminf(o.tps, 100.0f), t); klPut(0x42, o.batt, t);
-  if (o.ignOk) { klPut(0x0E, o.ign, t); psup[0x0E] = true; }
+  putVal(0x0C, (float)o.rpm, t); putVal(0x0D, (float)o.spd, t); putVal(0x05, (float)o.ect, t); putVal(0x0F, (float)o.iat, t);
+  putVal(0x0B, (float)o.map, t); putVal(0x11, fminf(o.tps, 100.0f), t); putVal(0x42, o.batt, t);
+  if (o.ignOk) { putVal(0x0E, o.ign, t); psup[0x0E] = true; }
   if (o.injOk) { pv[0xF1] = o.inj; page[0xF1] = t; psup[0xF1] = true; }         // injector pulse, ms (a gauge-only reading, no OBD-II PID)
   noteRpm();
 }
@@ -1693,6 +1734,8 @@ static uint8_t crpFastPid = 0;                        // the rail PID while it i
 static bool crpHave() { return crpSrc == 1 ? psup[0x23] : crpSrc == 2 ? psup[0x59] : (psup[0x23] || psup[0x59]); }
 static uint8_t crpPid() { return crpSrc == 1 ? 0x23 : crpSrc == 2 ? 0x59 : psup[0x23] ? 0x23 : psup[0x59] ? 0x59 : 0; }
 static uint8_t thrFast = 0;                           // the pedal / throttle PID on screen (CAN groups): asked in every request instead of once per rotation
+static volatile bool lamScr = false;                 // v1.5.3: an AFR / lambda figure is on screen
+static uint32_t lamAskAt = 0; static uint8_t lamFast = 0;                           // the lambda PID meanwhile: asked out of turn
 static uint16_t pidEvery(uint8_t pid, int tier) {          // shortest time between two requests of one PID (ms): fast movers every round, slow ones on a timer
   uint16_t e;
   switch (pid) {
@@ -1712,7 +1755,7 @@ static uint32_t liarAt = 0;                                          // round of
 static int nextWanted(int& rr, int tier) {
   for (int i = 0; i < 255; i++) {
     rr = (rr % 255) + 1;
-    if (psup[rr] && want[rr] == tier && rr != 0x0C && rr != 0x0D && rr != 0x01 && rr != crpFastPid && rr != thrFast && (int32_t)(iterNow - pskip[rr]) >= 0 && pidDue((uint8_t)rr, tier)) {
+    if (psup[rr] && want[rr] == tier && rr != 0x0C && rr != 0x0D && rr != 0x01 && rr != crpFastPid && rr != thrFast && (rr != lamFast || protoNum < 6) && (int32_t)(iterNow - pskip[rr]) >= 0 && pidDue((uint8_t)rr, tier)) {
       if (pback[rr] && !page[rr]) { if ((int32_t)(iterNow - liarAt) < 12) continue; liarAt = iterNow; }
       return rr;
     }
@@ -1754,6 +1797,8 @@ void obdTask(void*) {
         static const uint8_t TP[2] = {0x49, 0x11};                                          // accelerator pedal D first, then throttle position (they follow each other)
         for (int i = 0; i < 2 && !thrFast; i++) if (psup[TP[i]] && want[TP[i]] == 2 && (int32_t)(iterNow - pskip[TP[i]]) >= 0) thrFast = TP[i];
       }
+      lamFast = 0;
+      if (lamScr) { uint8_t lp = lamPid(); if (lp && (int32_t)(iterNow - pskip[lp]) >= 0) lamFast = lp; }
       if (vinPending && iter >= 6) { vinPending = false; readVin(); learnVin(); }
       if (multiOk && protoNum >= 6) {
         // CAN: RPM, speed and up to 4 more PIDs travel in ONE request (the last place rotates the background PIDs: alerts, trip, graphs)
@@ -1761,6 +1806,8 @@ void obdTask(void*) {
         ids[cnt++] = 0x0C; if (spdAsk()) ids[cnt++] = 0x0D;
         if (crpFastPid && pidLen(crpFastPid)) ids[cnt++] = crpFastPid;                      // the rail pressure on screen: in every request
         if (thrFast) ids[cnt++] = thrFast;                                                  // so is the pedal / throttle (at most 2 pinned in all: 2 places stay for the rotation)
+        bool lamAlone = false;                                                              // lambda on screen: every 45 ms at most (about 20 readings a second), in a request that keeps 2 places for the rotation, else in every 2nd one
+        if (lamFast && (uint32_t)(millis() - lamAskAt) >= 45 && (cnt + 3 <= multiMax || (iter & 1))) { lamAskAt = millis(); if (cnt < multiMax) ids[cnt++] = lamFast; else lamAlone = true; }
         int nOther = (int)multiMax - cnt; if (nOther < 0) nOther = 0;
         for (int k = 0; k < nOther; k++) {
           bool bg = (k == nOther - 1);
@@ -1771,7 +1818,8 @@ void obdTask(void*) {
           if (dup) continue;
           if (pidLen((uint8_t)p)) ids[cnt++] = (uint8_t)p; else if (single < 0) single = p;
         }
-        if (nOther == 0 && single < 0) { int p = nextWanted(rrFg, 2); if (p < 0) p = nextWanted(rrBg, 1); if (p >= 0) single = p; }       // the car takes so few PIDs per request that nothing is left for the rotation: one more request, so no PID starves
+        if (lamAlone) single = lamFast;
+        else if (nOther == 0 && single < 0) { int p = nextWanted(rrFg, 2); if (p < 0) p = nextWanted(rrBg, 1); if (p >= 0) single = p; }       // the car takes so few PIDs per request that nothing is left for the rotation: one more request, so no PID starves
         pollGroup(ids, cnt, fails);
         if (single >= 0 && multiOk) pollPid((uint8_t)single, fails);
       } else if (kMulti && protoNum >= 3 && protoNum <= 5) {
@@ -1781,6 +1829,7 @@ void obdTask(void*) {
           if (!spdAsk()) pollPid(0x0C, fails);                                           // no speed on this car: RPM alone
           else if (pollGroup(RS, 2, fails) < 2 && !abortWait()) pollPid(0x0D, fails);   // the car gave only one of them: speed is asked alone
           if (crpFastPid && h == 0) pollPid(crpFastPid, fails);                         // rail pressure on screen: once per round
+          else if (lamFast && h == 1 && iter % 4 == 1) pollPid(lamFast, fails);        // lambda on screen: every 4th round
           else pollOther(rrFg, rrBg, iter % 4 == 3 && h == (crpFastPid ? 1 : 0), fails);
         }
       } else {
@@ -1791,7 +1840,8 @@ void obdTask(void*) {
         int bgk = (crpFastPid && others > 1) ? 1 : 0;
         for (int k = 0; k < others; k++) {
           if (!sa && k == 1) pollPid(0x0C, fails);                                     // RPM twice per round, as with speed
-          if (crpFastPid && ((others > 1 && k == 0) || (others == 1 && (iter & 1) == 0))) pollPid(crpFastPid, fails);   // rail pressure on screen: every round (CAN fallback) / every 2nd round (K-line)
+          if (lamFast && (protoNum >= 6 ? k == 1 && (crpFastPid ? iter % 3 == 1 : iter % 3 != 0) : k == 0 && iter % 8 == 1)) pollPid(lamFast, fails);     // lambda on screen: 2 rounds of 3 (K-line: 1 of 8, the other values need the line too)
+          else if (crpFastPid && ((others > 1 && k == 0) || (others == 1 && (iter & 1) == 0))) pollPid(crpFastPid, fails);   // rail pressure on screen: every round (CAN fallback) / every 2nd round (K-line)
           else pollOther(rrFg, rrBg, iter % 4 == 3 && k == bgk, fails);                // on-screen PIDs 3 rounds out of 4, background ones in between
         }
       }
@@ -1828,7 +1878,7 @@ static void simStep(float dt) {
     }
     pv[p.id] = p.mn + (p.mx - p.mn) * f; page[p.id] = t; psup[p.id] = true;
   }
-  pv[0x0C] = rpm; pv[0x0D] = spd; pv[0x44] = 1.0f + 0.03f * sinf(simT * 3); pv[0x24] = pv[0x44]; pv[0x5C] = 35 + 57 * w;
+  pv[0x0C] = rpm; pv[0x0D] = spd; pv[0x44] = 1.0f + 0.03f * sinf(simT * 3); pv[0x24] = pv[0x44]; pv[V_LAM] = pv[0x24]; page[V_LAM] = t; pv[V_SPD0] = spd; pv[0x5C] = 35 + 57 * w;
   pv[0x51] = 1; psup[0x5B] = false; psup[0x78] = false; psup[0x59] = false;
   pv[0x42] = 13.9f + 0.4f * sinf(simT * 0.7f);
   pv[0x23] = (32.0f + 88.0f * fminf(rpm / 4500.0f, 1.0f) * (.45f + .55f * fminf(1.0f, q + .25f)) + 6.0f * sinf(simT * 5)) * 1000.0f;       // rail pressure (kPa): ~35 MPa idle, up to ~125 MPa
@@ -2269,7 +2319,7 @@ static float fuelRate(bool& ok, bool& est) {                    // litres per ho
     if (!om) return 0;
     air = (map * 1000.0f / (287.05f * ((oi ? iat : 30.0f) + 273.15f))) * (vehCc() / 1e6f) * (rpm / 120.0f) * 0.82f * 1000.0f;   // speed-density, VE about 0.82
   }
-  bool ol; float lam = getVal(0x24, ol); if (!ol || lam < 0.5f) lam = getVal(0x44, ol);
+  bool ol; float lam = getVal(V_LAM, ol); if (!ol || lam < 0.5f) lam = getVal(0x44, ol);
   if (!ol || lam < 0.5f || lam > 1.6f) lam = 1.0f;
   ok = true; return air / (14.7f * lam) * 3600.0f / 745.0f * fuelCal / 100.0f;
 }
@@ -2284,7 +2334,8 @@ static float crpVoltsOfKpa(float kPa) {               // v1.4.5: the one formula
   float p = kPa / 1000.0f * crpTrim / 100.0f;
   return (crpV0 + (CRP_VTOP - crpV0) * clampf(p / crpFs, 0, 1.2f)) / 100.0f;
 }
-static bool afrEst = false;                                         // the AFR on screen is an estimate from the narrow band O2 voltage (marked ~O2)
+enum : uint8_t { AK_NO, AK_MEAS, AK_O2, AK_CMD };                    // v1.5.3: where an AFR / lambda figure comes from: measured by the wideband sensor, estimated from the narrow band O2 voltage, only the ECU's target
+static const char* afrMark(uint8_t kd) { return kd == AK_O2 ? "~O2" : kd == AK_CMD ? "CMD" : nullptr; }      // how the screens mark it
 static float afrO2f = 0; static uint32_t afrO2t = 0;
 static float afrFromVolt(float v) {                                 // narrow band sensor: lean about 0.1 V, 14.7 at about 0.45 V, rich 0.8 V and over - an indication around stoichiometric, not a measurement
   if (v <= 0.10f) return 16.0f;
@@ -2301,16 +2352,20 @@ static bool afrFromO2(float& out) {                                 // O2 B1S1 v
   if (afrO2f <= 0 || t - afrO2t > 3000u) afrO2f = a; else if (t != afrO2t) afrO2f += 0.10f * (a - afrO2f);
   afrO2t = t; out = afrO2f; return true;
 }
-static float metricVal(int src, bool& ok) {
+static uint8_t lamRead(float& l, uint32_t& at) {                    // measured lambda (filtered), else the commanded one; at = time of the reading
+  bool o; uint8_t p = V_LAM; l = getVal(p, o); if (!o || l <= 0.4f) { p = 0x44; l = getVal(p, o); }
+  at = snapOn ? pageS[p] : page[p]; return !o || l <= 0.4f ? AK_NO : p == V_LAM ? AK_MEAS : AK_CMD;
+}
+static uint8_t afrRead(float& a, uint32_t& at) {                    // measured, else from the O2 voltage, else (last resort) the commanded lambda
+  float l, e; uint8_t kd = lamRead(l, at);
+  if (kd != AK_MEAS && afrFromO2(e)) { a = e; at = afrO2t; return AK_O2; }
+  a = l * 14.7f; return kd;
+}
+static float metricVal(int src, bool& ok, uint8_t* kind = nullptr) {
   if (src < 256) return getVal((uint8_t)src, ok);
   bool o1, o2;
   switch (src) {
-    case M_AFR: case M_LAMBDA: {
-      float l = getVal(0x24, o1); if (!o1 || l < 0.4f) l = getVal(0x44, o1);
-      ok = o1 && l > 0.4f;
-      if (src == M_AFR) { afrEst = false; if (!ok) { float a; if (afrFromO2(a)) { afrEst = true; ok = true; return a; } } }       // the car gives no lambda: the O2 voltage is the next best thing
-      return src == M_AFR ? l * 14.7f : l;
-    }
+    case M_AFR: case M_LAMBDA: { float v; uint32_t at; uint8_t kd = src == M_AFR ? afrRead(v, at) : lamRead(v, at); ok = kd != AK_NO; if (kind) *kind = kd; return v; }
     case M_BOOST: { float m = getVal(0x0B, o1), b = getVal(0x33, o2); ok = o1; return m - (o2 ? b : 101.0f); }
     case M_FUELRATE: { bool est; float f = fuelRate(ok, est); return f; }
     case M_CRP: { float k = crpKpa(ok); return crpVoltsOfKpa(k); }
@@ -2318,6 +2373,11 @@ static float metricVal(int src, bool& ok) {
   ok = false; return 0;
 }
 
+static float shownVal(int src, float v) {                           // v1.5.3: the figure on screen moves only when the value has really left it (0.6 of its last digit), so it does not flicker between two neighbours
+  static float h[3]; int i = src == 0x0D ? 0 : src == M_AFR ? 1 : src == M_LAMBDA ? 2 : -1; if (i < 0) return v;
+  float n = i == 0 ? 1 : i == 1 ? 10 : 100; if (fabsf(v - h[i]) * n >= 0.6f) h[i] = roundf(v * n) / n;
+  return h[i];
+}
 struct Met { StrId lab; const char* unit; uint8_t dec; float w, b, lo; int16_t src; float mul; float bmin, bmax; };
 #define NOW_ 1e9f
 static const Met MET[] = {
@@ -2343,8 +2403,8 @@ enum { MI_COOL = 0, MI_OIL, MI_INTAKE, MI_BATT, MI_AFR, MI_LOAD, MI_THR, MI_MAP,
 static bool srcSupported(int s) {                                // does the car give this reading? (a PID it lists, or the readings worked out from them)
   if (s >= D_TRIP) return true;                                  // trip / peaks of this drive: always there
   if (s == M_CRP) return crpHave();
-  if (s == M_AFR) return psup[0x24] || psup[0x44] || psup[0x14] || psup[0x15];      // lambda, or the narrow band O2 voltage (an estimate)
-  if (s == M_LAMBDA) return psup[0x24] || psup[0x44];
+  if (s == M_AFR) return psup[0x24] || psup[0x34] || psup[0x28] || psup[0x44] || psup[0x14] || psup[0x15];      // lambda, or the narrow band O2 voltage (an estimate)
+  if (s == M_LAMBDA) return psup[0x24] || psup[0x34] || psup[0x28] || psup[0x44];
   if (s == M_BOOST) return psup[0x0B];
   if (s == M_FUELRATE) return psup[0x5E] || psup[0x10] || (psup[0x0B] && psup[0x0C]);
   return s < 256 ? psup[s] : false;
@@ -2556,7 +2616,7 @@ static void loadPrefs() {
   firstRun = !prefs.isKey("inv");
   thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
   shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80);
-  dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0);
+  dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); spdCal = prefs.getInt("spdcal", 1000); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0);
 #ifdef TFT_INVERSION_ON
   invScreen = prefs.getBool("inv", true);                    // ST7789 boards normally need the inversion on
 #else
@@ -2575,6 +2635,7 @@ static void loadPrefs() {
   if (shiftRpm < 3000 || shiftRpm > 9000) shiftRpm = 6500;
   if (tankL < 3 || tankL > 200) tankL = 44;                 // motorcycles carry 4-25 L
   if (fuelCal < 70 || fuelCal > 130) fuelCal = 100;
+  if (spdCal < 900 || spdCal > 1100 || spdCal % 5) spdCal = 1000;
   if (crpFs < 50 || crpFs > 400) crpFs = 180;
   if (crpV0 < 0 || crpV0 > 200) crpV0 = 50;
   if (crpTrim < 50 || crpTrim > 150) crpTrim = 100;
@@ -2588,7 +2649,7 @@ static void savePrefs() {
   prefs.begin("gauge", false);
   prefs.putBool("thai", thai); prefs.putBool("warn", warnOn); prefs.putBool("park", parkOn); prefs.putBool("colr", colorful); prefs.putBool("afrrec", afrRec); prefs.putBool("appble", appBleOn); prefs.putUChar("dmain", dashMain);
   prefs.putInt("shift", shiftRpm); prefs.putInt("bright", bright); prefs.putBytes("slots", slots, 6); prefs.putBool("slc", slotsCustom);
-  prefs.putInt("tank", tankL); prefs.putInt("fcal", fuelCal); prefs.putInt("crpfs2", crpFs); prefs.putInt("crpv0", crpV0); prefs.putInt("crptrim", crpTrim); prefs.putInt("crpsrc", crpSrc); prefs.putBool("inv", invScreen); prefs.putInt("veh", vehModel); prefs.putInt("proto", lastProto);
+  prefs.putInt("tank", tankL); prefs.putInt("fcal", fuelCal); prefs.putInt("spdcal", spdCal); prefs.putInt("crpfs2", crpFs); prefs.putInt("crpv0", crpV0); prefs.putInt("crptrim", crpTrim); prefs.putInt("crpsrc", crpSrc); prefs.putBool("inv", invScreen); prefs.putInt("veh", vehModel); prefs.putInt("proto", lastProto);
   prefs.putBool("unitl", unitL100);
   prefs.putBool("flip", flipScr); prefs.putBool("abike", autoBike); prefs.putInt("amodel", autoModel);
   prefs.putInt("nvmap", nvmap); prefs.putBytes("vmap", vmap, sizeof vmap);
@@ -2612,10 +2673,14 @@ static int gsel = 0, gmode = 0;                           // graph set (0 rpm, 1
 static bool allMode = false;
 
 static void markWant(int pid, int tier) { if (pid > 0 && pid < 256 && want[pid] < tier) want[pid] = (uint8_t)tier; }
+static bool lamW = false;
 static void markSrc(int s, int tier) {
   if (s < 256) { markWant(s, tier); return; }
   switch (s) {
-    case M_AFR: case M_LAMBDA: markWant(0x24, tier); markWant(0x44, tier); if (s == M_AFR) { markWant(0x14, tier); if (!psup[0x14]) markWant(0x15, tier); } break;
+    case M_AFR: case M_LAMBDA: {                                      // the PID that measures it; the others only slowly, or in its place when the car has none
+      uint8_t lp = lamPid(); int t2 = lp ? 1 : tier; if (tier == 2) lamW = true;
+      markWant(lp, tier); markWant(0x44, t2); if (s == M_AFR) { markWant(0x14, t2); if (!psup[0x14]) markWant(0x15, t2); }
+    } break;
     case M_BOOST: markWant(0x0B, tier); markWant(0x33, tier); break;
     case M_CRP: if (crpSrc != 2) markWant(0x23, tier); if (crpSrc != 1) markWant(0x59, tier); break;
     case M_FUELRATE: markWant(0x5E, tier); markWant(0x10, tier); markWant(0x0B, tier); markWant(0x0F, tier); markWant(0x62, tier); markWant(0x63, tier); break;
@@ -2624,14 +2689,14 @@ static void markSrc(int s, int tier) {
 static const int ALL_ROWS = 5;
 static uint8_t allIdx[NPID]; static int allN = 0, allPg = 0;
 static void updateWants() {
-  memset(want, 0, sizeof want);
+  memset(want, 0, sizeof want); lamW = false; const uint8_t lp = lamPid();
   static const uint8_t BG[] = {0x05, 0x42, 0x5C, 0x5E, 0x10, 0x0B, 0x0F, 0x2F, 0x44, 0x24, 0x33, 0x04, 0x06, 0x62, 0x63, 0x11};
   for (unsigned i = 0; i < sizeof BG; i++) markWant(BG[i], 1);
   markSrc(M_CRP, 1);                                   // rail pressure: asked slowly in the background so the CRP log keeps filling
   markWant(0x0C, 2); markWant(0x0D, 2);
-  markWant(0x5E, 2); markWant(0x10, 2); markWant(0x24, 2); markWant(0x44, 2);      // fuel rate / air flow / lambda feed the trip and consumption figures all the time
-  if (!psup[0x24] && !psup[0x44]) { markWant(0x14, 2); if (!psup[0x14]) markWant(0x15, 2); }      // no lambda from the car: the AFR is estimated from the O2 voltage, which then is read all the time
-  if (scr == PG_DASH) { for (int i = 0; i < 6; i++) markSrc(MET[slots[i]].src, 2); markWant(0x11, 2); if (dashMain == 1) markSrc(M_CRP, 2); }      // (the throttle bar under the dial; CRP volts only when they are in the centre)
+  markWant(0x5E, 2); markWant(0x10, 2); markWant(lp, 2); markWant(0x44, lp ? 1 : 2);      // fuel rate / air flow / lambda feed the trip and consumption figures all the time
+  if (!lp) { markWant(0x14, 2); if (!psup[0x14]) markWant(0x15, 2); }      // no measured lambda from the car: the AFR is estimated from the O2 voltage, which then is read all the time
+  if (scr == PG_DASH) { for (int i = 0; i < 6; i++) markSrc(MET[slots[i]].src, 2); markWant(0x11, 2); if (dashMain == 1) markSrc(M_CRP, 2); if (dashMain == 2) markSrc(M_AFR, 2); }      // (the throttle bar under the dial; CRP volts / AFR only when they are in the centre)
   else if (scr == PG_DATA) {
     gridBuild();
     if (gridPages > 1) { int nx = ((gridPg + 1) % gridPages) * GRID_PG; for (int i = nx; i < gridN && i < nx + GRID_PG; i++) markSrc(gridT[i].src, 1); }      // the next page in the background (it has its values when the page chip is tapped; more would slow the tiles on screen) ...
@@ -2648,7 +2713,7 @@ static void updateWants() {
   else if (scr == PG_TRIP || scr == PG_PARK) { markSrc(M_FUELRATE, 2); markWant(0x2F, 2); }
   else if (scr == PG_STATUS) { markWant(0x21, 2); markWant(0x30, 2); markWant(0x31, 2); }
   else if (scr == PG_LOG || scr == PG_CRP || scr == PG_CRPCAL) { markSrc(M_CRP, 2); if (scr == PG_LOG) { markWant(0x11, 2); markSrc(M_AFR, 2); } }
-  listenWant = (scr == PG_LISTEN);
+  listenWant = (scr == PG_LISTEN); lamScr = lamW;
 }
 
 static const char* protoName(int p) {
@@ -2784,10 +2849,11 @@ static bool tabTap(int x, int y, Page cur) {                    // true when the
 static void dtile(int i) {
   const Met& m = MET[slots[i]]; int x = DT_X[i], y = DT_Y[i];
   tile(x, y, 83, 38);
-  lab(m.lab, LB_TILE, x + 8, thai ? y + 15 : y + 12, T.dim, AL_L, 68);
-  bool ok; float f = metricVal(m.src, ok); char b[16] = "--"; uint16_t col = T.dim;
-  if (ok) { float v = f * m.mul; fmtv(b, sizeof b, v, m.dec); col = valCol(m, v); }
-  if (m.src == M_AFR && ok && afrEst) txt(F_LS, "~O2", x + 77, thai ? y + 15 : y + 12, T.dim, AL_R);        // an estimate from the O2 voltage
+  bool ok; uint8_t kd = AK_NO; float f = metricVal(m.src, ok, &kd); const char* mk = afrMark(kd);
+  lab(m.lab, LB_TILE, x + 8, thai ? y + 15 : y + 12, T.dim, AL_L, mk ? 66 - textW(F_LS, mk) : 68);
+  char b[16] = "--"; uint16_t col = T.dim;
+  if (ok) { float v = shownVal(m.src, f * m.mul); fmtv(b, sizeof b, v, m.dec); col = valCol(m, v); }
+  if (mk) txt(F_LS, mk, x + 77, thai ? y + 15 : y + 12, T.dim, AL_R);        // ~O2: an estimate from the O2 voltage, CMD: only the target of the ECU
   valueFit(b, m.unit, x + 8, y + 30, col, AL_L, 67);
 }
 static const int RCX = 160, RCY = 97, RR = 53;
@@ -2827,11 +2893,11 @@ static void ringDraw(float rpm) {                                               
 }
 // dash centre shows one of three values: 0 speed, 1 CRP volts (K-line mode: trip km), 2 AFR (a tap on the ring steps to the next)
 static int dashN() { return linkMode == 1 ? 2 : 3; }
-static void dashOf(int m, char* t, size_t n, const char*& unit, float& frac, StrId& lid) {
+static void dashOf(int m, char* t, size_t n, const char*& unit, float& frac, StrId& lid, uint8_t& kd) {
   if (m == 1 && linkMode == 1) { fmtv(t, n, tDist, 1); unit = "km"; frac = fmodf(tDist, 10.0f) / 10.0f; lid = S_DIST; }      // K-line mode: trip distance
   else if (m == 1) { bool o; float v = metricVal(M_CRP, o); if (o) { int cv = (int)lroundf(clampf(v, 0, 9.99f) * 100); snprintf(t, n, "%d.%02d", cv / 100, cv % 100); } else strcpy(t, "--"); unit = "V"; frac = o ? v / 5 : 0; lid = S_CRPV; }
-  else if (m == 2) { bool o; float a = metricVal(M_AFR, o); if (o) fmtv(t, n, clampf(a, 0, 99.9f), 1); else strcpy(t, "--"); unit = ""; frac = o ? (a - 10) / 10 : 0; lid = S_AFR; }
-  else { float sp = gv0(0x0D); snprintf(t, n, "%d", (int)sp); unit = "km/h"; frac = sp / 200; lid = S_SPEED; }
+  else if (m == 2) { bool o; float a = metricVal(M_AFR, o, &kd); if (o) fmtv(t, n, clampf(shownVal(M_AFR, a), 0, 99.9f), 1); else strcpy(t, "--"); unit = ""; frac = o ? (a - 10) / 10 : 0; lid = S_AFR; }
+  else { float sp = gv0(0x0D); snprintf(t, n, "%d", (int)shownVal(0x0D, sp)); unit = "km/h"; frac = sp / 200; lid = S_SPEED; }
 }
 static void drawDash() {
   float rpm = rpmUi; if (dashMain >= dashN()) dashMain = 0;
@@ -2840,10 +2906,10 @@ static void drawDash() {
   ringDraw(rpm);
   char b[16]; fmtThou(b, sizeof b, (int)rpm);
   txtVU(F_NS, b, F_LS, "rpm", RCX, 76, T.accL, T.accL, AL_C);
-  char ct[12]; const char* cu; float cf; StrId cl;
-  dashOf(dashMain, ct, sizeof ct, cu, cf, cl);                                      // centre value
+  char ct[12]; const char* cu; float cf; StrId cl; uint8_t kd = AK_NO;
+  dashOf(dashMain, ct, sizeof ct, cu, cf, cl, kd);                                      // centre value
   if (dashMain == 0) { txt(F_NXL, ct, RCX, 115, T.text, AL_C); txt(F_LS, "km/h", RCX, 131, T.dim, AL_C); }
-  else { txt(F_NXM, ct, RCX, 111, T.accL, AL_C); txt(F_LS, dashMain == 1 ? (linkMode == 1 ? "trip km" : "CRP volts") : (afrEst ? "AFR ~O2" : "AFR"), RCX, 131, T.dim, AL_C); }
+  else { txt(F_NXM, ct, RCX, 111, T.accL, AL_C); txt(F_LS, dashMain == 1 ? (linkMode == 1 ? "trip km" : "CRP volts") : (kd == AK_O2 ? "AFR ~O2" : kd == AK_CMD ? "AFR CMD" : "AFR"), RCX, 131, T.dim, AL_C); }
   tile(9, 168, 302, 29);                                                            // Throttle: label, value in %, bar (the same strip as under the dial on the app)
   bool tok; float tp = metricVal(0x11, tok); char tb[12]; if (tok) fmtv(tb, sizeof tb, clampf(tp, 0, 100), 1); else strcpy(tb, "--");
   int lw = labW(S_THR, LB_TILE), vx = max(67, 18 + lw + 8);
@@ -2909,10 +2975,11 @@ static void drawData() {
   for (int j = 0; j < n; j++) {
     const DTile& t = gridT[i0 + j]; int x = GX[j & 3], y = GY[j >> 2];
     tile(x, y, 71, 33);
-    lab(t.lab, LB_TILE, x + 6, thai ? y + 14 : y + 11, T.dim, AL_L, 62);
-    bool ok; float f = t.src >= D_TRIP ? derivedVal(t.src, ok) : metricVal(t.src, ok); char b[16] = "--"; uint16_t col = T.dim;
-    if (ok) { float v = f * t.mul; fmtv(b, sizeof b, v, t.dec); col = t.mi >= 0 ? valCol(MET[t.mi], v) : hueOf(t.src); if (t.src == 0x03 || t.src == 0x51) { pidText(t.src, f, b, sizeof b); col = T.text; } }
-    if (t.src == M_AFR && ok && afrEst) txt(F_LS, "~O2", x + 67, thai ? y + 14 : y + 11, T.dim, AL_R);        // an estimate from the O2 voltage
+    bool ok; uint8_t kd = AK_NO; float f = t.src >= D_TRIP ? derivedVal(t.src, ok) : metricVal(t.src, ok, &kd); const char* mk = afrMark(kd);
+    lab(t.lab, LB_TILE, x + 6, thai ? y + 14 : y + 11, T.dim, AL_L, mk ? 58 - textW(F_LS, mk) : 62);
+    char b[16] = "--"; uint16_t col = T.dim;
+    if (ok) { float v = shownVal(t.src, f * t.mul); fmtv(b, sizeof b, v, t.dec); col = t.mi >= 0 ? valCol(MET[t.mi], v) : hueOf(t.src); if (t.src == 0x03 || t.src == 0x51) { pidText(t.src, f, b, sizeof b); col = T.text; } }
+    if (mk) txt(F_LS, mk, x + 67, thai ? y + 14 : y + 11, T.dim, AL_R);        // ~O2 / CMD, as on the Dash
     valueFit(b, t.unit, x + 7, y + 28, col, AL_L, 58);
   }
   tabBar(1);
@@ -3056,15 +3123,17 @@ static void logVehicleChanged(bool guess) {                      // the vehicle 
 static void logStep() {
   bool own = logVehicleCheck(), ok; float rpm = getVal(0x0C, ok); if (!own || !ok || rpm < 400) return;
   int b = logBin(rpm);
-  if (afrRec && !vehDiesel()) {
-    bool o1, o2; float t = getVal(0x11, o1), a = metricVal(M_AFR, o2);
-    if (o1 && o2 && a > 6 && a < 25) {
+  static uint32_t seenAt = 0; float a; uint32_t at; uint8_t kd = afrRead(a, at); bool fresh = (kd == AK_MEAS || kd == AK_O2) && at != seenAt;       // v1.5.3: a reading counts once, however long it stays; the ECU's target (CMD) is not a reading
+  if (fresh) seenAt = at;
+  if (fresh && afrRec && !vehDiesel()) {
+    bool o1; float t = getVal(0x11, o1);
+    if (o1 && a > 6 && a < 25) {
       afrAxes(); int r = (int)(axPos(amYs, AMR, rpm) + 0.5f), c = (int)(axPos(AXS, AMC, t) + 0.5f); uint16_t ac = (uint16_t)lroundf(a * 100);
       if (!amN[r][c]) amMn[r][c] = amMx[r][c] = ac; else { if (ac < amMn[r][c]) amMn[r][c] = ac; if (ac > amMx[r][c]) amMx[r][c] = ac; }
       amN[r][c]++; amSum[r][c] += a; if (!demoMode) logMark((uint8_t)(1 << (r / LC_ROWS)));
     }
   }
-  for (int k = 0; k < 2; k++) { bool o; float v = metricVal(k ? M_AFR : M_CRP, o); if (!o) continue; LogBin& L = logB[k][b]; L.n++; L.sum += v; L.mn = fminf(L.mn, v); L.mx = fmaxf(L.mx, v); if (!demoMode) logMark(1 << (LC_N - 1)); }
+  for (int k = 0; k < 2; k++) { bool o = fresh; float v = k ? a : metricVal(M_CRP, o); if (!o) continue; LogBin& L = logB[k][b]; L.n++; L.sum += v; L.mn = fminf(L.mn, v); L.mx = fmaxf(L.mx, v); if (!demoMode) logMark(1 << (LC_N - 1)); }
 }
 
 // ---- petrol AFR LOG page: the app's heat map ----
@@ -3094,7 +3163,7 @@ static void afrRowLab(char* b, size_t n, int v) {                // 800, 1.4K, 4
 static void afrMap(bool rok, float rpm) {
   afrAxes(); tile(9, 56, 302, 141);
   const uint16_t MAG = C(255, 63, 210), WHT = 0xFFFF;
-  bool ot, oa; float tps = getVal(0x11, ot), afr = metricVal(M_AFR, oa); bool live = rok && rpm >= 400 && ot;
+  bool ot, oa; uint8_t kd = AK_NO; float tps = getVal(0x11, ot), afr = shownVal(M_AFR, metricVal(M_AFR, oa, &kd)); bool live = rok && rpm >= 400 && ot;
   float fr_ = live ? axPos(amYs, AMR, rpm) : 0, fc_ = live ? axPos(AXS, AMC, tps) : 0; int lr = live ? (int)(fr_ + 0.5f) : -1, lc = live ? (int)(fc_ + 0.5f) : -1;
   bool sel = afrSelR >= 0 && (uint32_t)(millis() - afrSelAt) < 5000; char b[56], u[12], v1[12], v2[12], v3[12];
   // the line on top: the cell picked by a tap, or the live position; and the REC switch
@@ -3107,7 +3176,7 @@ static void afrMap(bool rok, float rpm) {
     char t[12]; if (rok) fmtThou(t, sizeof t, (int)rpm); else strcpy(t, "--");
     char w[8]; if (ot) snprintf(w, sizeof w, "%d%%", (int)lroundf(tps)); else strcpy(w, "--");
     snprintf(b, sizeof b, "%s rpm  TPS %s", t, w); txt(F_US, b, 18, 68, T.text);
-    if (live && oa) { fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, "AFR %s", v1); txt(F_US, b, 250, 68, afr >= 14.2f && afr <= 15.2f ? T.good : T.text, AL_R); }
+    if (live && oa) { fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, kd == AK_CMD ? "CMD %s" : "AFR %s", v1); txt(F_US, b, 250, 68, afr >= 14.2f && afr <= 15.2f ? T.good : T.text, AL_R); }
   }
   { bool on = afrRec; rr(256, 58, 47, 13, 6, on ? T.panel : T.dark, on ? T.hot : T.line);
     if (on) disc(264, 64, 2.6f, T.hot); else { disc(264, 64, 2.6f, T.dim); disc(264, 64, 1.2f, T.dark); }
@@ -3235,7 +3304,7 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
     int a = pg * 40, c = min(40, tot - a); if (c < 0) c = 0; int m = 4;
     mfbO[0] = pg; mfbO[1] = (uint8_t)pages; mfbO[2] = (uint8_t)c; mfbO[3] = (uint8_t)tot;
     for (int k = 0; k < c; k++) {
-      uint8_t id = ids[a + k]; float v = getVal(id, ok); mfbO[m] = id;
+      uint8_t id = ids[a + k]; float v = getVal(id == 0x0D ? V_SPD0 : id, ok); mfbO[m] = id;
       if (ok) mS32(mfbO, m + 1, v * 100); else mP32(mfbO, m + 1, MFB_NODATA);
       m += 5;
     }
@@ -3339,7 +3408,7 @@ static void drawAll() {
     const Pid& p = PIDS[allIdx[k]];
     char id[6]; snprintf(id, sizeof id, "%02X", p.id); txt(F_UM, id, 17, y + 17, T.accL);
     char nm[40]; fitText(nm, sizeof nm, p.name, F_US, 168); txt(F_US, nm, 42, y + 17, T.text);
-    bool ok; float v = getVal(p.id, ok); char b[16]; const char* un = "";
+    bool ok; float v = getVal(p.id == 0x0D ? V_SPD0 : p.id, ok); char b[16]; const char* un = "";      // (this list shows what the ECU sent)
     pidRow(p, v, ok, b, sizeof b, un);
     if (ok && (p.id == 0x03 || p.id == 0x51)) pidText(p.id, v, b, sizeof b);                      // a code: its name
     txtVU(F_NM, b, F_LS, un, 304, y + 17, ok ? T.text : T.dim, T.dim, AL_R);
@@ -3930,7 +3999,7 @@ static void tapCodes(int x, int y, bool first) {
 }
 
 // ---------- setup ----------
-static const int SU_Y0 = 32, SU_H = 35, SU_N = 4;           // v1.5.0: no theme cards: the 4 rows fill 32..172 (the chips start at 177)
+static const int SU_Y0 = 32, SU_H = 28, SU_N = 5;           // v1.5.3: 5 rows (SPD CAL) fill 32..172 (the chips start at 177)
 static void rowLabel(int y, int h, StrId mainL, StrId sub, bool hasSub) {
   hl(9, y + h - 1, 302, T.sep);
   int o = (h - 28) / 2;                                              // rows taller than 28 px keep their text centred
@@ -3948,6 +4017,13 @@ static void setupRow(int i) {
     case 1: rowLabel(y, SU_H, S_SHIFT, S_SHIFTD, true); fmtThou(b, sizeof b, shiftRpm); stepBtns(y, SU_H, b, ""); break;
     case 2: rowLabel(y, SU_H, S_COLORS, S_COLTIP, true); chipId(S_STD, 164, y + 4, 70, SU_H - 9, !invScreen); chipId(S_INV, 238, y + 4, 73, SU_H - 9, invScreen); break;
     case 3: rowLabel(y, SU_H, S_FLIP, S_FLIPD, true); chipId(S_NORMAL, 164, y + 4, 70, SU_H - 9, !flipScr); chipId(S_FLIPPED, 238, y + 4, 73, SU_H - 9, flipScr); break;
+    case 4: {                                                        // v1.5.3: speed factor to match a GPS; under it the speed the ECU sends > the speed on the gauge (ASCII in both languages)
+      hl(9, y + SU_H - 1, 302, T.sep); txt(F_US, "SPD CAL", 14, y + 11, T.text);
+      bool o1, o2; float r0 = getVal(V_SPD0, o1), v = getVal(0x0D, o2); char p[24];
+      if (linkState == 2 && !demoMode && o1 && o2) snprintf(p, sizeof p, "ECU %d > %d", (int)lroundf(r0), (int)shownVal(0x0D, v)); else strcpy(p, "match to GPS");
+      txt(F_LS, p, 14, y + SU_H - 5, T.dim);
+      snprintf(b, sizeof b, spdCal == 1000 ? "0.0" : "%+.1f", (spdCal - 1000) / 10.0f); stepBtns(y, SU_H, b, "%");
+    } break;
   }
 }
 static void drawSetup() {
@@ -4011,6 +4087,9 @@ static void tapSetup(int x, int y, bool first) {
     } else if (i == 3 && first) {
       if (hit(x, y, 164, ry, 70, rh) && flipScr) { flipScr = false; applyFlip(); savePrefs(); }
       else if (hit(x, y, 238, ry, 73, rh) && !flipScr) { flipScr = true; applyFlip(); savePrefs(); }
+    } else if (i == 4) {
+      if (hit(x, y, 164, ry, 30, rh)) { stepVal(spdCal, 900, 1100, -1, 5); saveSoon(); }
+      else if (hit(x, y, 281, ry, 30, rh)) { stepVal(spdCal, 900, 1100, 1, 5); saveSoon(); }
     }
   }
 }
