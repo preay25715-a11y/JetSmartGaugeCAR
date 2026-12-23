@@ -11,6 +11,8 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.5: AFR FUEL (More page): AFR = lambda x the ratio of the chosen fuel (petrol 14.7, E10, E20, E85, LPG, CNG); another fuel starts a new AFR log. Less delay: a real step of the speed / lambda shows after two readings, the throttle and the lambda on
+//         screen are asked more often on slow buses, only the changed 20 x 20 px cells go to the panel, a finger ends the frame being drawn, flash writes wait for a finished frame. A value that arrives during the snapshot never shows as "--".
 // v1.5.4: SETUP: the Screen (upside down) row is gone, 4 taller rows; a saved upside-down setting is still applied. Less waste, nothing else changed on the gauge screens, in the app frames or on the bus: the large Thai bitmaps that are never drawn stay out of both images (about 260 KB of flash), a page only prepares what lies in the band being drawn,
 //         one text buffer for all OBD-II answers instead of a heap block per request, the settings write only the keys that changed, smaller tables (about 2.7 KB of RAM), leftovers of the old adapter layer removed.
 // v1.5.3: speed: SPD CAL on SETUP (-10 .. +10 %, to match a GPS) and a filter (one ECU sample at a time: spikes out, the 1 km/h steps smoothed, a standstill reads 0 at once); AFR: a measured lambda first (PID 24, else 34, else 28),
@@ -59,7 +61,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.4"
+#define FW_VERSION "v1.5.5"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -77,6 +79,10 @@ static bool colorful = true;                     // each reading in its own colo
 enum { D_TRIP = 300, D_AVGS, D_DRIVE, D_PKRPM, D_PKSPD, D_PKCOOL, D_MINB, D_TFUEL, D_ECOAVG, D_ECONOW, D_PKINT, D_MAXB };       // K-line mode: derived readings on the data page (trip, fuel, this drive's peaks)
 static int shiftRpm = 6500, bright = 80, tankL = 44, fuelCal = 100;
 static int spdCal = 1000;                              // v1.5.3: speed factor, % x10 (900 .. 1100): the ECU speed x this = the speed on the gauge (set against a GPS)
+enum { FU_N = 6 };                               // v1.5.5: the fuel the AFR is shown for: AFR = lambda x its stoichiometric ratio ("fuel" in NVS, 0 = petrol). Diesel cars: always 14.7, as before
+static const float FU_ST[FU_N] = {14.7f, 14.1f, 13.5f, 9.8f, 15.5f, 17.2f};
+static const char* const FU_NM[FU_N] = {"Petrol 14.7", "E10 14.1", "E20 13.5", "E85 9.8", "LPG 15.5", "CNG 17.2"};
+static uint8_t fuelSel = 0; static uint32_t fuelAt = 0;      // fuelAt: when it was last changed (the log waits until the choice stands)
 static bool invScreen = false;                   // panel colour polarity (runtime INVON / INVOFF)
 static uint8_t dashMain = 0;                      // dash centre shows 0 speed, 1 CRP volts, 2 AFR
 static uint8_t slots[6] = {0, 1, 2, 3, 4, 5};
@@ -248,7 +254,7 @@ static const Pid PIDS[] = {
 static const int NPID = sizeof(PIDS) / sizeof(PIDS[0]);
 
 static float pv[256];
-static volatile uint32_t dataSeq = 0;                // counts new RPM / speed readings: the screen loop draws a frame at once when it moves
+static volatile uint32_t dataSeq = 0;                // counts new readings of RPM, speed and everything on screen: the screen loop draws a frame at once when it moves
 static bool psup[256]; static uint8_t want[256];     // want: 0 no, 1 background, 2 on screen
 static volatile bool wantsDirty = false;             // the PID list of the car is known (or changed): the screen loop makes the want list again
 static uint32_t page[256];
@@ -438,9 +444,10 @@ static int kExpect(const uint8_t* rq, int rn) {                  // ISO 9141-2 f
   if ((p & 0x1F) == 0 || p == 0x01) return 6;
   uint8_t l = pidLen(p); return l ? 2 + l : -1;
 }
+static bool abortWait();
 // One request on the K-line. The reply frames are cut out of the byte stream (the board repeats our own bytes first: skipped), checked and written to o as text lines.
 static int kExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, String& o) {
-  uint32_t el = (uint32_t)(millis() - kLast); if (el < kP3) vTaskDelay(kP3 - el);
+  uint32_t el = (uint32_t)(millis() - kLast); if (el < kP3) { vTaskDelay(kP3 - el); if (abortWait()) return 0; }      // (v1.5.5: another connection was picked during the pause: nothing more is sent)
   klOpen();
   uint8_t f[72]; int fn = kFrame(rq, rn, f);
   uint32_t tSent = millis();
@@ -448,6 +455,7 @@ static int kExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, Stri
   static uint8_t a[200]; int k = 0, pos = -1, nm = 0, expd = kExpect(rq, rn); bool garbled = false;
   uint32_t deadline = tSent + firstTmo + (uint32_t)fn, tLast = tSent;
   int want = maxMsgs ? maxMsgs : 1; uint32_t settle = maxMsgs ? (rn > 2 ? 30u : 0u) : 60u;
+  int need = 0, have = 0; if (maxMsgs && rn > 2 && rq[0] == 0x01) for (int i = 1; i < rn; i++) need += 1 + pidLen(rq[i]);      // v1.5.5: a combined request is complete when every PID is in: no 30 ms of listening for more
   for (;;) {
     bool got = false;
     while (Serial2.available() && k < (int)sizeof a) { a[k++] = (uint8_t)Serial2.read(); got = true; }
@@ -470,7 +478,7 @@ static int kExec(const uint8_t* rq, int rn, int maxMsgs, uint32_t firstTmo, Stri
       if (s == a[pos + L - 1] && L > hdr + 1) {
         const uint8_t* d = a + pos + hdr; int dl = L - hdr - 1; kEcuAddr = a[pos + 2];
         if (dl >= 3 && d[0] == 0x7F && d[2] == 0x78) { if ((int32_t)(deadline - now) < 1500) deadline = now + 1500; }
-        else { wHex(o, d, dl > 46 ? 46 : dl); nm++; }
+        else { wHex(o, d, dl > 46 ? 46 : dl); nm++; if (need && d[0] == 0x41 && (have += dl - 1) >= need) settle = 0; }
       }
       pos += L;
     }
@@ -571,10 +579,11 @@ static float decodePid(uint8_t id, const uint8_t* b, int n) {
 }
 
 static bool snapOn = false; static uint32_t snapNow = 0; static float pvS[256]; static bool psupS[256]; static uint32_t pageS[256];   // data snapshot taken once per frame
+static inline bool notOld(uint32_t age, uint32_t lim) { return age < lim || age > 0xFFFFFFFFu - 2000u; }      // v1.5.5: the OBD task (other core) may store a reading just after "now" was taken: its age is then a little below 0, not 49 days (it showed "--" / 0 rpm for one frame)
 static float getVal(uint8_t pid, bool& ok) {
   uint32_t now = snapOn ? snapNow : millis();
   if (demoMode) { ok = true; return snapOn ? pvS[pid] : pv[pid]; }
-  ok = (linkState == 2) && (snapOn ? psupS[pid] : psup[pid]) && (now - (snapOn ? pageS[pid] : page[pid]) < ((pid == 0x0C || pid == 0x0D || pid == V_SPD0) ? 3000u : 8000u));
+  ok = (linkState == 2) && (snapOn ? psupS[pid] : psup[pid]) && notOld(now - (snapOn ? pageS[pid] : page[pid]), (pid == 0x0C || pid == 0x0D || pid == V_SPD0) ? 3000u : 8000u);
   return snapOn ? pvS[pid] : pv[pid];
 }
 
@@ -874,8 +883,11 @@ static void fltStep(Flt& s, float x, uint32_t t, float tau, float lo, float hi, 
   uint32_t dt = t - s.t; s.t = t;
   if (!s.on || dt > 3000) { s.a = s.b = s.f = x; s.on = true; return; }                       // the first reading, or a gap: start again from it
   float m = dt < 400 ? fmaxf(fminf(s.a, s.b), fminf(fmaxf(s.a, s.b), x)) : x;                 // the middle one of the last three: a single wild reading never shows (slow K-line: old readings say nothing about this one)
+  const bool same = fabsf(x - s.b) <= lo;                                                     // the last two readings say the same
   s.a = s.b; s.b = x;
   float e = m - s.f, k = dt / (dt + tau), q = fminf(1, (fabsf(e) - lo) / (hi - lo));           // k comes from the time between the readings (the same steadiness on a fast and a slow bus);
+  if (dt < 400) fast = 1;                                                                     // v1.5.5: m beyond hi means that two of the last three readings are out there: a real step, taken over at once (a single wild one is already out)
+  else if (same && q > 0) k = 1;                                                              // the same on a slow bus: two readings that agree
   if (q > 0) k = fmaxf(k, k + (fast - k) * q);                                                // a difference beyond the noise (lo .. hi) is a real change: followed quickly
   s.f += k * e;                                                                               // (never past the readings: no overshoot)
 }
@@ -901,7 +913,7 @@ static void lamFeed(uint8_t pid, float l, uint32_t t) {
 }
 static void putVal(uint8_t pid, float v, uint32_t t) {
   if (!plausible(pid, v)) return;
-  pv[pid] = pid == 0x0D ? spdFeed(v, t) : v; page[pid] = t; if (pid == 0x0C || pid == 0x0D) dataSeq = dataSeq + 1;
+  pv[pid] = pid == 0x0D ? spdFeed(v, t) : v; page[pid] = t; if (pid == 0x0C || pid == 0x0D || want[pid] == 2) dataSeq = dataSeq + 1;
 }
 static void storePid(uint8_t pid, const uint8_t* b, int n, uint32_t t) {
   putVal(pid, decodePid(pid, b, n), t);
@@ -1712,6 +1724,7 @@ static bool crpHave() { return crpSrc == 1 ? psup[0x23] : crpSrc == 2 ? psup[0x5
 static uint8_t crpPid() { return crpSrc == 1 ? 0x23 : crpSrc == 2 ? 0x59 : psup[0x23] ? 0x23 : psup[0x59] ? 0x59 : 0; }
 static uint8_t thrFast = 0;                           // the pedal / throttle PID on screen (CAN groups): asked in every request instead of once per rotation
 static volatile bool lamScr = false;                 // v1.5.3: an AFR / lambda figure is on screen
+static volatile bool thrScr = false;                 // v1.5.5: the throttle bar (Dash) / the throttle axis of the log is on screen
 static uint32_t lamAskAt = 0; static uint8_t lamFast = 0;                           // the lambda PID meanwhile: asked out of turn
 static uint16_t pidEvery(uint8_t pid, int tier) {          // shortest time between two requests of one PID (ms): fast movers every round, slow ones on a timer
   uint16_t e;
@@ -1732,7 +1745,7 @@ static uint32_t liarAt = 0;                                          // round of
 static int nextWanted(int& rr, int tier) {
   for (int i = 0; i < 255; i++) {
     rr = (rr % 255) + 1;
-    if (psup[rr] && want[rr] == tier && rr != 0x0C && rr != 0x0D && rr != 0x01 && rr != crpFastPid && rr != thrFast && (rr != lamFast || protoNum < 6) && (int32_t)(iterNow - pskip[rr]) >= 0 && pidDue((uint8_t)rr, tier)) {
+    if (psup[rr] && want[rr] == tier && rr != 0x0C && rr != 0x0D && rr != 0x01 && rr != crpFastPid && rr != thrFast && rr != lamFast && (int32_t)(iterNow - pskip[rr]) >= 0 && pidDue((uint8_t)rr, tier)) {
       if (pback[rr] && !page[rr]) { if ((int32_t)(iterNow - liarAt) < 12) continue; liarAt = iterNow; }
       return rr;
     }
@@ -1773,9 +1786,11 @@ void obdTask(void*) {
       if (multiOk && protoNum >= 6) {                                                       // CAN: the pedal (else the throttle) on screen travels with RPM in every request; K-line has no room for it
         static const uint8_t TP[2] = {0x49, 0x11};                                          // accelerator pedal D first, then throttle position (they follow each other)
         for (int i = 0; i < 2 && !thrFast; i++) if (psup[TP[i]] && want[TP[i]] == 2 && (int32_t)(iterNow - pskip[TP[i]]) >= 0) thrFast = TP[i];
-      }
+      } else if (thrScr && psup[0x11] && (int32_t)(iterNow - pskip[0x11]) >= 0) thrFast = 0x11;     // v1.5.5: one PID per request: the throttle bar gets its own place (see "extra" below)
       lamFast = 0;
       if (lamScr) { uint8_t lp = lamPid(); if (lp && (int32_t)(iterNow - pskip[lp]) >= 0) lamFast = lp; }
+      // v1.5.5: one PID per request: an extra request per round for what moves with the pedal: throttle and lambda in turn (one of them alone: every 2nd round). On top of the usual round, so the other values keep their places
+      const bool lamX = lamFast && protoNum < 6; const uint8_t extra = thrFast && lamX ? (iter & 1 ? thrFast : lamFast) : iter & 1 ? 0 : thrFast ? thrFast : lamX ? lamFast : 0;
       if (vinPending && iter >= 6) { vinPending = false; readVin(); learnVin(); }
       if (multiOk && protoNum >= 6) {
         // CAN: RPM, speed and up to 4 more PIDs travel in ONE request (the last place rotates the background PIDs: alerts, trip, graphs)
@@ -1806,24 +1821,26 @@ void obdTask(void*) {
           if (!spdAsk()) pollPid(0x0C, fails);                                           // no speed on this car: RPM alone
           else if (pollGroup(RS, 2, fails) < 2 && !abortWait()) pollPid(0x0D, fails);   // the car gave only one of them: speed is asked alone
           if (crpFastPid && h == 0) pollPid(crpFastPid, fails);                         // rail pressure on screen: once per round
-          else if (lamFast && h == 1 && iter % 4 == 1) pollPid(lamFast, fails);        // lambda on screen: every 4th round
           else pollOther(rrFg, rrBg, iter % 4 == 3 && h == (crpFastPid ? 1 : 0), fails);
+          if (h == 0 && extra && fails < 8 && !abortWait()) pollPid(extra, fails);
         }
       } else {
         // one PID per request: RPM twice per round (the gauge people watch), speed once, then the others (K-line: 1, CAN fallback: 2)
         bool sa = spdAsk();
-        pollPid(0x0C, fails); if (sa) { pollPid(0x0D, fails); pollPid(0x0C, fails); }
+        auto ask = [&](uint8_t p) { if (!abortWait()) pollPid(p, fails); };          // (another connection was picked: not one request more)
+        ask(0x0C); if (sa) { ask(0x0D); if (extra) ask(extra); ask(0x0C); }          // the extra one between speed and the 2nd RPM: the RPM readings stay evenly spaced
         int others = (protoNum >= 6 || protoNum == 0 || !sa) ? 2 : 1;                  // no speed to ask: its place goes to the other PIDs
         int bgk = (crpFastPid && others > 1) ? 1 : 0;
         for (int k = 0; k < others; k++) {
-          if (!sa && k == 1) pollPid(0x0C, fails);                                     // RPM twice per round, as with speed
-          if (lamFast && (protoNum >= 6 ? k == 1 && (crpFastPid ? iter % 3 == 1 : iter % 3 != 0) : k == 0 && iter % 8 == 1)) pollPid(lamFast, fails);     // lambda on screen: 2 rounds of 3 (K-line: 1 of 8, the other values need the line too)
-          else if (crpFastPid && ((others > 1 && k == 0) || (others == 1 && (iter & 1) == 0))) pollPid(crpFastPid, fails);   // rail pressure on screen: every round (CAN fallback) / every 2nd round (K-line)
-          else pollOther(rrFg, rrBg, iter % 4 == 3 && k == bgk, fails);                // on-screen PIDs 3 rounds out of 4, background ones in between
+          if (!sa && k == 1) ask(0x0C);                                     // RPM twice per round, as with speed
+          if (lamFast && protoNum >= 6 && k == 1 && (crpFastPid ? iter % 3 == 1 : iter % 3 != 0)) ask(lamFast);     // lambda on screen: 2 rounds of 3
+          else if (crpFastPid && ((others > 1 && k == 0) || (others == 1 && (iter & 1) == 0))) ask(crpFastPid);   // rail pressure on screen: every round (CAN fallback) / every 2nd round (K-line)
+          else if (!abortWait()) pollOther(rrFg, rrBg, iter % 4 == 3 && k == bgk, fails);                // on-screen PIDs 3 rounds out of 4, background ones in between
         }
+        if (!sa && extra) ask(extra);
       }
       if (fails < 8) learnTick();                                     // v1.4.6: one PID the car did not list, now and then
-      if (millis() - lastMil > (protoNum >= 6 ? 2000u : 4000u)) { pollPid(0x01, fails); lastMil = millis(); }   // warning lamp / readiness bits (K-line: every request counts, so less often)
+      if (millis() - lastMil > (protoNum >= 6 ? 2000u : 4000u) && !abortWait()) { pollPid(0x01, fails); lastMil = millis(); }   // warning lamp / readiness bits (K-line: every request counts, so less often)
       if ((iter & 7) == 0) vTaskDelay(1); else taskYIELD();           // the bus calls wait for the car themselves; a breath for the idle task now and then
     }
     linkDown();
@@ -1924,14 +1941,19 @@ static uint16_t mixRgb(Rgb a, Rgb b, int t256) {          // t = 0..256 : a -> b
 }
 
 // ---------- plain fills ----------
-static void fillBand(uint16_t c) {
-  uint32_t cc = (uint32_t)c | ((uint32_t)c << 16); uint32_t* p = (uint32_t*)tPix;
-  for (int i = 0; i < SCR_W * BAND_H / 2; i++) p[i] = cc;
+static inline void fill16(uint16_t* p, int n, uint16_t c) {      // v1.5.5: n pixels of one colour, two at a time
+  if (n <= 0) return;
+  if ((uintptr_t)p & 2) { *p++ = c; n--; }
+  uint32_t cc = (uint32_t)c | ((uint32_t)c << 16); uint32_t* q = (uint32_t*)p; int k = n >> 1;
+  for (; k >= 8; k -= 8, q += 8) { q[0] = cc; q[1] = cc; q[2] = cc; q[3] = cc; q[4] = cc; q[5] = cc; q[6] = cc; q[7] = cc; }
+  while (k-- > 0) *q++ = cc;
+  if (n & 1) *(uint16_t*)q = c;
 }
+static void fillBand(uint16_t c) { fill16(tPix, SCR_W * BAND_H, c); }
 static void fr(int x, int y, int w, int h, uint16_t c) {
   int x0 = max(x, 0), x1 = min(x + w, SCR_W), y0 = max(y, bandY0), y1 = min(y + h, bandY1);
   if (x1 <= x0 || y1 <= y0) return;
-  for (int yy = y0; yy < y1; yy++) { uint16_t* p = rowPtr(yy); for (int i = x0; i < x1; i++) p[i] = c; }
+  for (int yy = y0; yy < y1; yy++) fill16(rowPtr(yy) + x0, x1 - x0, c);
 }
 static void frA(int x, int y, int w, int h, uint16_t c, uint32_t a) {
   int x0 = max(x, 0), x1 = min(x + w, SCR_W), y0 = max(y, bandY0), y1 = min(y + h, bandY1);
@@ -1969,9 +1991,9 @@ static void rrImpl(int x, int y, int w, int h, int r, const Rgb* top, const Rgb*
     uint16_t* p = rowPtr(yy);
     if (k >= r && k >= 1) {                                   // straight rows
       int xa = max(x, 0), xb = min(x + w, SCR_W);
-      if (bc < 0) { for (int i = xa; i < xb; i++) p[i] = fc; }
+      if (bc < 0) fill16(p + xa, xb - xa, fc);
       else {
-        for (int i = max(x + 1, 0); i < min(x + w - 1, SCR_W); i++) p[i] = fc;
+        { int a = max(x + 1, 0); fill16(p + a, min(x + w - 1, SCR_W) - a, fc); }
         if (x >= 0 && x < SCR_W) p[x] = (uint16_t)bc;
         if (x + w - 1 >= 0 && x + w - 1 < SCR_W) p[x + w - 1] = (uint16_t)bc;
       }
@@ -1985,6 +2007,7 @@ static void rrImpl(int x, int y, int w, int h, int r, const Rgb* top, const Rgb*
         if (px < 0 || px >= SCR_W) continue;
         uint32_t o = ro[j], in = ri && j ? ri[j - 1] : 0;
         if (o == 0) continue;
+        if (in == 255) { p[px] = fc; continue; }               // well inside (o is 255 there too)
         uint16_t d = p[px];
         d = blendA(d, fc, o);
         if (bc >= 0 && o > in) d = blendA(d, (uint16_t)bc, o - in);
@@ -1994,7 +2017,7 @@ static void rrImpl(int x, int y, int w, int h, int r, const Rgb* top, const Rgb*
     int sa = max(x + r, 0), sb = min(x + w - r, SCR_W);        // straight part of this row
     uint16_t sc = fc;
     if (bc >= 0 && k < 1) sc = (uint16_t)bc;
-    for (int i = sa; i < sb; i++) p[i] = sc;
+    fill16(p + sa, sb - sa, sc);
   }
 }
 static void rr(int x, int y, int w, int h, int r, uint16_t fill, int bc = -1) { rrImpl(x, y, w, h, r, nullptr, nullptr, fill, bc); }
@@ -2154,8 +2177,9 @@ static void blit4(const uint8_t* bm, int w, int h, int px, int py, uint16_t fg) 
   int r0 = max(0, bandY0 - py), r1 = min(h, bandY1 - py), c0 = max(0, -px), c1 = min(w, SCR_W - px);
   for (int r = r0; r < r1; r++) {
     uint16_t* d = rowPtr(py + r) + px;
-    for (int c = c0; c < c1; c++) {
-      int idx = r * w + c; uint8_t v = pgm_read_byte(&bm[idx >> 1]); v = (idx & 1) ? (v & 15) : (v >> 4);
+    for (int c = c0, idx = r * w + c0; c < c1; c++, idx++) {
+      uint8_t v = pgm_read_byte(&bm[idx >> 1]);
+      if (!(idx & 1)) { if (!v) { c++; idx++; continue; } v >>= 4; } else v &= 15;       // (an empty byte: two empty pixels)
       if (v) d[c] = v == 15 ? fg : blendA(d[c], fg, (uint32_t)v * 17);
     }
   }
@@ -2270,17 +2294,28 @@ static void subHeader(StrId title, StrId rightId, bool hasRight) {
 static bool hitBack(int x, int y) { return hit(x, y, 9, 4, 64, 20); }
 
 // ---------- band loop ----------
-static uint32_t bandHash[NBAND]; static bool bandHashOk[NBAND];
-static void presentBand(int b) {                              // push the band unless it is identical to what is already on the panel
-  uint32_t h = 2166136261u; const uint32_t* p = (const uint32_t*)tPix;
-  for (int i = 0; i < SCR_W * BAND_H / 2; i++) h = (h ^ p[i]) * 16777619u;
-  if (bandHashOk[b] && bandHash[b] == h) return;
-  bandHash[b] = h; bandHashOk[b] = true;
-  tft.pushImage(0, b * BAND_H, SCR_W, BAND_H, tPix);
+static const int NCELL = 16, CELL_W = SCR_W / NCELL;          // v1.5.5: a band is compared in 16 cells of 20 x 20 px: only the changed ones go to the panel (a moving needle or digit: about 1/6 of the bytes)
+static uint32_t cellHash[NBAND][NCELL]; static bool bandHashOk[NBAND]; static uint8_t bandKey[NBAND];      // bandKey: != 0: the band shows only the tab bar (see tabKey)
+static void presentBand(int b) {                              // push the cells that differ from what is already on the panel
+  uint32_t h[NCELL]; const uint32_t* p = (const uint32_t*)tPix;
+  for (int c = 0; c < NCELL; c++) h[c] = 2166136261u;
+  for (int y = 0; y < BAND_H; y++) for (int c = 0; c < NCELL; c++) { uint32_t v = h[c]; for (int i = 0; i < CELL_W / 2; i++) v = ((v << 5 | v >> 27) ^ *p++) * 0x9E3779B1u; h[c] = v; }
+  const bool all = !bandHashOk[b]; bandHashOk[b] = true;
+  for (int c = 0; c < NCELL;) {
+    if (!all && cellHash[b][c] == h[c]) { c++; continue; }
+    const int c0 = c; while (c < NCELL && (all || cellHash[b][c] != h[c])) { cellHash[b][c] = h[c]; c++; }       // a run of changed cells
+    const int x = c0 * CELL_W, w = (c - c0) * CELL_W;
+    if (w == SCR_W) { tft.pushImage(0, b * BAND_H, SCR_W, BAND_H, tPix); break; }
+    tft.startWrite(); tft.setAddrWindow(x, b * BAND_H, w, BAND_H);
+    for (int y = 0; y < BAND_H; y++) tft.pushPixels(tPix + y * SCR_W + x, w);
+    tft.endWrite();
+  }
 }
 static void invalidatePanel() { for (int i = 0; i < NBAND; i++) bandHashOk[i] = false; }
 
 static bool vehDiesel() { if (ecuDieselKnown) return ecuDiesel; int m = effModel(); return m >= 0 && (MODELS[m].flags & VF_D); }
+static float afrSt() { return vehDiesel() ? FU_ST[0] : FU_ST[fuelSel]; }      // v1.5.5: the stoichiometric AFR of the fuel in use
+static float afrEq() { return FU_ST[0] / afrSt(); }            // an AFR x this = the petrol AFR of the same lambda (colour scale, limits)
 static bool vehFromEcu() { return ecuDieselKnown; }           // true when petrol / diesel was read from the car itself
 static bool vehHybrid() { int m = effModel(); return (ecuHybrid && !demoMode) || (m >= 0 && (MODELS[m].flags & VF_H)); }
 static bool vehBike() { int m = effModel(); return m >= 0 ? (MODELS[m].flags & VF_M) != 0 : autoBike; }
@@ -2310,7 +2345,7 @@ static float fuelRate(bool& ok, bool& est) {                    // litres per ho
   }
   bool ol; float lam = getVal(V_LAM, ol); if (!ol || lam < 0.5f) lam = getVal(0x44, ol);
   if (!ol || lam < 0.5f || lam > 1.6f) lam = 1.0f;
-  ok = true; return air / (14.7f * lam) * 3600.0f / 745.0f * fuelCal / 100.0f;
+  ok = true; return air / (afrSt() * lam) * 3600.0f / 745.0f * fuelCal / 100.0f;
 }
 static float crpKpa(bool& ok) {                       // common-rail pressure from the ECU as it sends it (kPa): PID 23 (diesel / direct injection) or 59
   bool o; float k;
@@ -2326,7 +2361,7 @@ static float crpVoltsOfKpa(float kPa) {               // v1.4.5: the one formula
 enum : uint8_t { AK_NO, AK_MEAS, AK_O2, AK_CMD };                    // v1.5.3: where an AFR / lambda figure comes from: measured by the wideband sensor, estimated from the narrow band O2 voltage, only the ECU's target
 static const char* afrMark(uint8_t kd) { return kd == AK_O2 ? "~O2" : kd == AK_CMD ? "CMD" : nullptr; }      // how the screens mark it
 static float afrO2f = 0; static uint32_t afrO2t = 0;
-static float afrFromVolt(float v) {                                 // narrow band sensor: lean about 0.1 V, 14.7 at about 0.45 V, rich 0.8 V and over - an indication around stoichiometric, not a measurement
+static float afrFromVolt(float v) {                                 // (petrol scale) narrow band sensor: lean about 0.1 V, 14.7 at about 0.45 V, rich 0.8 V and over - an indication around stoichiometric, not a measurement
   if (v <= 0.10f) return 16.0f;
   if (v <= 0.45f) return 16.0f - 1.3f * (v - 0.10f) / 0.35f;
   if (v <= 0.80f) return 14.7f - 1.5f * (v - 0.45f) / 0.35f;
@@ -2337,7 +2372,7 @@ static bool afrFromO2(float& out) {                                 // O2 B1S1 v
   bool ov; float v = getVal(0x14, ov); uint32_t t = snapOn ? pageS[0x14] : page[0x14];
   if (!ov) { v = getVal(0x15, ov); t = snapOn ? pageS[0x15] : page[0x15]; }
   if (!ov || v > 1.3f) return false;
-  float a = afrFromVolt(v);
+  float a = afrFromVolt(v) / afrEq();
   if (afrO2f <= 0 || t - afrO2t > 3000u) afrO2f = a; else if (t != afrO2t) afrO2f += 0.10f * (a - afrO2f);
   afrO2t = t; out = afrO2f; return true;
 }
@@ -2348,7 +2383,7 @@ static uint8_t lamRead(float& l, uint32_t& at) {                    // measured 
 static uint8_t afrRead(float& a, uint32_t& at) {                    // measured, else from the O2 voltage, else (last resort) the commanded lambda
   float l, e; uint8_t kd = lamRead(l, at);
   if (kd != AK_MEAS && afrFromO2(e)) { a = e; at = afrO2t; return AK_O2; }
-  a = l * 14.7f; return kd;
+  a = l * afrSt(); return kd;
 }
 static float metricVal(int src, bool& ok, uint8_t* kind = nullptr) {
   if (src < 256) return getVal((uint8_t)src, ok);
@@ -2600,7 +2635,7 @@ static void loadPrefs() {
   firstRun = !prefs.isKey("inv");
   thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
   shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80);
-  dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); spdCal = prefs.getInt("spdcal", 1000); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0);
+  dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); spdCal = prefs.getInt("spdcal", 1000); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0); fuelSel = prefs.getUChar("fuel", 0);
 #ifdef TFT_INVERSION_ON
   invScreen = prefs.getBool("inv", true);                    // ST7789 boards normally need the inversion on
 #else
@@ -2636,6 +2671,7 @@ static void loadPrefs() {
   if (crpV0 < 0 || crpV0 > 200) crpV0 = 50;
   if (crpTrim < 50 || crpTrim > 150) crpTrim = 100;
   if (crpSrc > 2) crpSrc = 0;
+  if (fuelSel >= FU_N) fuelSel = 0;
   if (autoModel < -1 || autoModel >= NMODEL) autoModel = -1;
   for (int i = 0; i < nvmap; i++) { vmap[i].c[5] = 0; if (vmap[i].m >= NMODEL) vmap[i].m = 0; }
   if (lastProto < 3 || lastProto > 9) lastProto = 0;                 // the J1850 buses (1, 2) of the old ELM327 days are gone
@@ -2654,6 +2690,7 @@ static void savePrefs() {
   svBool("flip", flipScr); svBool("abike", autoBike); svInt("amodel", autoModel);
   svInt("nvmap", nvmap); svBytes("vmap", vmap, sizeof vmap);
   svUChar("conn", connSel); svUChar("lmode", linkMode); svUChar("canpin", canPinSel);
+  if (fuelSel || prefs.isKey("fuel")) svUChar("fuel", fuelSel);                 // (petrol from the start: no key at all, the store stays as it was)
   svBytes("pkall", &pkA, sizeof pkA);
   if (prefs.isKey("theme")) prefs.remove("theme"); if (prefs.isKey("uproto")) prefs.remove("uproto");     // v1.5.0: the keys of the removed theme / bus pickers go (isKey first: no NVS error for a missing key)
   prefs.end();
@@ -2671,7 +2708,8 @@ static bool redraw = true;
 static int gsel = 0, gmode = 0;                           // graph set (0 rpm, 1 temps, 2 afr, 3 batt) and time base (0 = 60 s, 1 = 15 min)
 static bool allMode = false;
 
-static void markWant(int pid, int tier) { if (pid > 0 && pid < 256 && want[pid] < tier) want[pid] = (uint8_t)tier; }
+static uint8_t wantB[256];                                // the list being made: the OBD task (other core) never sees a half-made one
+static void markWant(int pid, int tier) { if (pid > 0 && pid < 256 && wantB[pid] < tier) wantB[pid] = (uint8_t)tier; }
 static bool lamW = false;
 static void markSrc(int s, int tier) {
   if (s < 256) { markWant(s, tier); return; }
@@ -2688,7 +2726,7 @@ static void markSrc(int s, int tier) {
 static const int ALL_ROWS = 5;
 static uint8_t allIdx[NPID]; static int allN = 0, allPg = 0;
 static void updateWants() {
-  memset(want, 0, sizeof want); lamW = false; const uint8_t lp = lamPid();
+  memset(wantB, 0, sizeof wantB); lamW = false; const uint8_t lp = lamPid();
   static const uint8_t BG[] = {0x05, 0x42, 0x5C, 0x5E, 0x10, 0x0B, 0x0F, 0x2F, 0x44, 0x24, 0x33, 0x04, 0x06, 0x62, 0x63, 0x11};
   for (unsigned i = 0; i < sizeof BG; i++) markWant(BG[i], 1);
   markSrc(M_CRP, 1);                                   // rail pressure: asked slowly in the background so the CRP log keeps filling
@@ -2712,7 +2750,8 @@ static void updateWants() {
   else if (scr == PG_TRIP || scr == PG_PARK) { markSrc(M_FUELRATE, 2); markWant(0x2F, 2); }
   else if (scr == PG_STATUS) { markWant(0x21, 2); markWant(0x30, 2); markWant(0x31, 2); }
   else if (scr == PG_LOG || scr == PG_CRP || scr == PG_CRPCAL) { markSrc(M_CRP, 2); if (scr == PG_LOG) { markWant(0x11, 2); markSrc(M_AFR, 2); } }
-  listenWant = (scr == PG_LISTEN); lamScr = lamW;
+  listenWant = (scr == PG_LISTEN); lamScr = lamW; thrScr = scr == PG_DASH || scr == PG_LOG;
+  memcpy(want, wantB, sizeof want);
 }
 
 static const char* protoName(int p) {
@@ -2854,37 +2893,52 @@ static void dtile(int i) {
 }
 static const int RCX = 160, RCY = 97, RR = 53;
 static const int RSEG = 48;                                                         // the tacho is 48 segments with thin gaps, as on the Jet Smart Gauge app (v1.6.12)
-static void ringDraw(float rpm) {                                                   // tacho: inner disc, then the segments (per pixel: one atan2 for each pixel of the ring)
+// v1.5.5: what never changes of the ring (coverage and segment of each of its pixels) is worked out once, from the same formula as before; the left half is kept (about 1000 pixels), the right half is its mirror image
+static uint16_t rgPx[1040], rgAt[114]; static int8_t rgX0[113]; static bool rgOk = false;       // coverage | segment << 8 | (segment of the mirror pixel - (46 - segment)) << 14; the first entry / first dx of each row -56 .. 56
+static uint32_t ringPix(int dx, int dy, int& si) {
+  const float PI_ = 3.14159265f, SEGW = 1.5f * PI_ / RSEG; int d2 = dx * dx + dy * dy; if (d2 < 45 * 45 || d2 > 62 * 62) return 0;
+  float cv = clampf(3.5f - fabsf(sqrtf((float)d2) - RR) + 0.5f, 0, 1);              // the ring is 7 px wide
+  if (cv < 0.004f) return 0;
+  float sw = fastAtan2((float)dy, (float)dx) - 0.75f * PI_; if (sw < 0) sw += 2 * PI_;
+  if (sw >= 1.5f * PI_) return 0;                                                   // the open part at the bottom
+  si = (int)(sw / SEGW); if (si >= RSEG) si = RSEG - 1;
+  float loc = sw - si * SEGW, ed = fminf(loc, SEGW - loc) * RR;                     // px from the nearest edge of the segment
+  cv *= clampf(ed - 0.35f + 0.5f, 0, 1);                                            // a gap of about 0.7 px between the segments, and a clean cut at both ends
+  return cv < 0.004f ? 0 : (uint32_t)(cv * 255 + 0.5f);
+}
+static void ringBuild() {
+  int n = 0;
+  for (int dy = -56; dy <= 56; dy++) {
+    int a = 1, z = 0, si = 0; for (int dx = -57; dx <= 0; dx++) if (ringPix(dx, dy, si)) { if (a > 0) a = dx; z = dx; }
+    rgAt[dy + 56] = (uint16_t)n; rgX0[dy + 56] = (int8_t)a;
+    if (a <= 0) for (int dx = a; dx <= z && n < 1040; dx++) { int sl = 0, sr = 0; uint32_t v = ringPix(dx, dy, sl); ringPix(-dx, dy, sr); rgPx[n++] = (uint16_t)(v | (uint32_t)sl << 8 | (uint32_t)((sr - (46 - sl)) & 3) << 14); }
+  }
+  rgAt[113] = (uint16_t)n; rgOk = true;
+}
+static void ringDraw(float rpm) {                                                   // tacho: inner disc, then the segments
   if (offBand(RCY - 62, RCY + 63)) return;
+  if (!rgOk) ringBuild();
   float frac = clampf(rpm / (ringMaxK() * 1000.0f), 0, 1); bool over = rpm >= shiftRpm;
   int nLit = (int)lroundf(frac * RSEG);                                             // whole segments, as on the app
   const float rq = ringMaxK() * 1000.0f / (float)shiftRpm;                          // rpm per shift rpm at the end of the full sweep (colour of the segments)
-  const float PI_ = 3.14159265f, SEGW = 1.5f * PI_ / RSEG;
-  uint16_t sc[RSEG];                                                                // lit colour of every segment: green ... red at the shift point (colourful), or the accent (hot over the shift point)
-  for (int i = 0; i < RSEG; i++) sc[i] = colorful ? rpmCol((i + 0.5f) / RSEG * rq) : (over ? T.hot : mixRgb(TA.accD, TA.accL, i * 256 / (RSEG - 1)));
-  int ya = max(RCY - 62, bandY0), yb = min(RCY + 62, bandY1 - 1);
+  static uint16_t sc[RSEG]; static float scQ = -1; static uint8_t scK = 0xFF;       // lit colour of every segment: green ... red at the shift point (colourful), or the accent (hot over the shift point)
+  const uint8_t ck = colorful ? 2 : over ? 1 : 0;
+  if (rq != scQ || ck != scK) { scQ = rq; scK = ck; for (int i = 0; i < RSEG; i++) sc[i] = colorful ? rpmCol((i + 0.5f) / RSEG * rq) : (over ? T.hot : mixRgb(TA.accD, TA.accL, i * 256 / (RSEG - 1))); }
+  int ya = max(RCY - 56, bandY0), yb = min(RCY + 56, bandY1 - 1);
   for (int py = ya; py <= yb; py++) {
-    uint16_t* row = rowPtr(py); int dy = py - RCY;
-    for (int px = RCX - 62; px <= RCX + 62; px++) {
-      int dx = px - RCX, d2 = dx * dx + dy * dy;
-      if (d2 > 62 * 62 || px < 0 || px >= SCR_W) continue;
-      uint16_t* p = row + px;
-      if (d2 <= 41 * 41) { *p = T.disc; continue; }
-      float d = sqrtf((float)d2);
-      if (d2 < 45 * 45) {
-        float cv = clampf(43.0f - d + 0.5f, 0, 1); *p = blendA(*p, T.disc, (uint32_t)(cv * 255 + 0.5f));
-        float c2 = clampf(1.0f - fabsf(d - 42.5f), 0, 1); if (c2 > 0.004f) *p = blendA(*p, T.discLine, (uint32_t)(c2 * 255 + 0.5f));
-        continue;
+    uint16_t* row = rowPtr(py) + RCX; int dy = py - RCY, dd = dy * dy;
+    if (dd < 45 * 45) {                                                             // the disc: solid inside, its edge and outline blended
+      int in = -1; if (dd <= 41 * 41) { in = (int)sqrtf((float)(41 * 41 - dd)); while (in * in + dd > 41 * 41) in--; while ((in + 1) * (in + 1) + dd <= 41 * 41) in++; fill16(row - in, 2 * in + 1, T.disc); }
+      for (int dx = in + 1; dx * dx + dd < 45 * 45; dx++) {
+        float d = sqrtf((float)(dx * dx + dd)), cv = clampf(43.0f - d + 0.5f, 0, 1), c2 = clampf(1.0f - fabsf(d - 42.5f), 0, 1);
+        for (int k = 0; k < (dx ? 2 : 1); k++) { uint16_t* p = row + (k ? dx : -dx); *p = blendA(*p, T.disc, (uint32_t)(cv * 255 + 0.5f)); if (c2 > 0.004f) *p = blendA(*p, T.discLine, (uint32_t)(c2 * 255 + 0.5f)); }
       }
-      float cv = clampf(3.5f - fabsf(d - RR) + 0.5f, 0, 1);                         // the ring is 7 px wide
-      if (cv < 0.004f) continue;
-      float sw = fastAtan2((float)dy, (float)dx) - 0.75f * PI_; if (sw < 0) sw += 2 * PI_;
-      if (sw >= 1.5f * PI_) continue;                                               // the open part at the bottom
-      int si = (int)(sw / SEGW); if (si >= RSEG) si = RSEG - 1;
-      float loc = sw - si * SEGW, ed = fminf(loc, SEGW - loc) * RR;                 // px from the nearest edge of the segment
-      cv *= clampf(ed - 0.35f + 0.5f, 0, 1);                                        // a gap of about 0.7 px between the segments, and a clean cut at both ends
-      if (cv < 0.004f) continue;
-      *p = blendA(*p, si < nLit ? sc[si] : T.track, (uint32_t)(cv * 255 + 0.5f));
+    }
+    int dx = rgX0[dy + 56];
+    for (int i = rgAt[dy + 56]; i < rgAt[dy + 57]; i++, dx++) {
+      uint32_t e = rgPx[i], a = e & 255; if (!a) continue;
+      int sl = (e >> 8) & 63, sr = 46 - sl + (int)(e >> 14);
+      row[dx] = blendA(row[dx], sl < nLit ? sc[sl] : T.track, a); if (dx) row[-dx] = blendA(row[-dx], sr < nLit ? sc[sr] : T.track, a);
     }
   }
 }
@@ -3031,13 +3085,14 @@ static void logRamClear() { amClear(); for (auto& s : logB) for (auto& b : s) { 
 // cut off after it. A cell is 8 B: samples (u16, stops at 65535), average x1000, min x100, max x100 (u16): the average comes back within 0.0005 AFR, min / max exactly.
 static const int LC_N = 5, LC_ROWS = 5, LC_HD = 12; static const uint8_t LC_MAGIC = 'L', LC_VER = 1;
 static const uint32_t LOG_SAVE_MS = 90000;                       // a changed log is written this long after the first change
-static const uint32_t LK_BIKE = 1u << 8, LK_KL = 1u << 9, LK_DSL = 1u << 10, LK_DSLK = 1u << 11, LK_SET = 1u << 31;             // vehicle key: model + 1 in the low byte, then the flags (DSLK: petrol / diesel has been read from the car)
+static const uint32_t LK_BIKE = 1u << 8, LK_KL = 1u << 9, LK_DSL = 1u << 10, LK_DSLK = 1u << 11, LK_FUEL = 7u << 12, LK_SET = 1u << 31;             // vehicle key: model + 1 in the low byte, then the flags (DSLK: petrol / diesel has been read from the car; FUEL: fuelSel, 0 = petrol as in every older log)
 struct LogHead { uint8_t mg, ver; uint16_t gen; uint32_t key; uint16_t top, z; uint32_t crc; };
 static uint8_t logBuf[LC_HD + LC_ROWS * AMC * 8 + 4];            // one chunk on its way to / from the flash (536 B, static: the loop task's stack stays small)
 static_assert(LC_HD + sizeof logB + 4 <= sizeof logBuf && sizeof(LogHead) == 16, "log chunk size");
 static uint32_t logKey = 0, logDirtyAt = 0, logLinkAt = 0, logDiffAt = 0; static uint16_t logGen = 1;
 static uint8_t logDirty = 0, logPass = 0;                        // chunks changed since they were written / still to write in the save that is running (bit 4 = the rpm tables)
 static bool logNow = false, logBad = false, logFail = false;     // save without waiting; this save had a failure; the last save failed (NOSAVE on the log page)
+static bool logFast = false;                                     // the save that is running was asked for (page left, CLEAR, DEMO, restart): no pauses
 static bool logWait = true;                                      // the vehicle is only a guess until the link is up and the VIN has been looked at
 static uint32_t logCrc(const uint8_t* p, size_t n) { uint32_t c = ~0u; while (n--) { c ^= *p++; for (int i = 0; i < 8; i++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); } return ~c; }
 static void logName(int i, char* k) { k[0] = i == LC_N - 1 ? 'b' : 'a'; k[1] = i == LC_N - 1 ? 0 : (char)('0' + i); k[2] = 0; }
@@ -3081,9 +3136,11 @@ static void logSaveTick() {                                      // every loop()
   if (!logPass) {
     if (!logDirty) { logNow = false; return; }
     if (!logNow && millis() - logDirtyAt < LOG_SAVE_MS) return;
-    logPass = logDirty; logDirty = 0; logNow = logBad = false;
+    logPass = logDirty; logDirty = 0; logFast = logNow; logNow = logBad = false;
   }
-  Preferences p; bool ok = p.begin("afrlog", false);
+  if (logNow) logFast = true;
+  static uint32_t putAt = 0; if (!logFast && millis() - putAt < 300) return;                             // v1.5.5: the save that runs by itself: one block every 0.3 s
+  putAt = millis(); Preferences p; bool ok = p.begin("afrlog", false);
   if (!ok || logHdr) {
     if (ok) { logHdr = false; LogHead h = {LC_MAGIC, LC_VER, logGen, logKey, amTop, 0, 0}; h.crc = logCrc((const uint8_t*)&h, sizeof h - 4); ok = logPut(p, "h", &h, sizeof h); if (!ok) logHdr = true; }
     if (!ok) { logMark(logPass); logPass = 0; logFail = true; }  // tried again in 90 s
@@ -3106,14 +3163,16 @@ static bool logVehicleCheck() {                                  // true = the l
   if (linkMode > 1) return false;                                // the YAMAHA bench modes have no vehicle
   uint32_t now = millis(); if (linkState != 2) logLinkAt = 0; else if (!logLinkAt) logLinkAt = now | 1;
   bool kn = ecuDieselKnown, dsl = ecuDiesel; if (!ecuDieselKnown) kn = false;                                                    // (the OBD task resets "known" first)
-  uint32_t k = LK_SET | (uint8_t)(effModel() + 1) | (vehBike() ? LK_BIKE : 0) | (linkMode == 1 ? LK_KL : 0) | (kn ? LK_DSLK | (dsl ? LK_DSL : 0) : 0);
+  uint32_t k = LK_SET | (uint8_t)(effModel() + 1) | (vehBike() ? LK_BIKE : 0) | (linkMode == 1 ? LK_KL : 0) | (kn ? LK_DSLK | (dsl ? LK_DSL : 0) : 0) | (vehDiesel() ? 0 : (uint32_t)fuelSel << 12);
   afrAxes();                                                     // (moves the rows of an empty map only)
   if (!logKey) { logKey = k; logHdr = true; }
   uint32_t d = k ^ logKey; if (!(k & LK_DSLK) || !(logKey & LK_DSLK)) d &= ~(LK_DSL | LK_DSLK);                                  // petrol / diesel counts once the car has said it, both times
+  if ((k | logKey) & LK_DSL) d &= ~LK_FUEL;                       // v1.5.5: the fuel says nothing about a diesel
   bool rows = (effModel() >= 0 || kn) && afrTop() != amTop;      // the same vehicle on another redline
   if (!d && !rows) { logDiffAt = 0; if (kn && !(logKey & LK_DSLK)) { logKey = k; logHdr = true; } return true; }
-  if (logWait && !(linkState == 2 && (linkMode == 1 || now - logLinkAt > 20000))) return false;                 // a guess: wait for the VIN, or 20 s on a car that gives none
-  if (d == LK_DSL) { if (!logDiffAt) logDiffAt = now | 1; if (now - logDiffAt < 3000) return false; }                            // a car whose PID 01 and 51 disagree must not wipe its log again and again
+  if (logWait && !(linkState == 2 && (linkMode == 1 || (int32_t)(now - logLinkAt) > 20000))) return false;      // (signed: "| 1" may be 1 ms ahead of now; it wiped the log at once on every 2nd ms) a guess: wait for the VIN, or 20 s on a car that gives none
+  if ((d & LK_FUEL) && now - fuelAt < 5000) return false;        // v1.5.5: the chip steps through the fuels: only a choice that stands for 5 s starts a new log
+  if (d == LK_DSL) { if (!logDiffAt) logDiffAt = now | 1; if ((int32_t)(now - logDiffAt) < 3000) return false; }                 // (signed, as above) a car whose PID 01 and 51 disagree must not wipe its log again and again
   logWait = false; logDiffAt = 0; logClear(); logKey = k; afrAxes(); return true;
 }
 static void logVehicleChanged(bool guess) {                      // the vehicle / link mode was set. guess: the VIN or the link will tell what it is
@@ -3128,7 +3187,7 @@ static void logStep() {
   if (fresh) seenAt = at;
   if (fresh && afrRec && !vehDiesel()) {
     bool o1; float t = getVal(0x11, o1);
-    if (o1 && a > 6 && a < 25) {
+    if (o1 && a * afrEq() > 6 && a * afrEq() < 25) {
       afrAxes(); int r = (int)(axPos(amYs, AMR, rpm) + 0.5f), c = (int)(axPos(AXS, AMC, t) + 0.5f); uint16_t ac = (uint16_t)lroundf(a * 100);
       if (!amN[r][c]) amMn[r][c] = amMx[r][c] = ac; else { if (ac < amMn[r][c]) amMn[r][c] = ac; if (ac > amMx[r][c]) amMx[r][c] = ac; }
       amN[r][c]++; amSum[r][c] += a; if (!demoMode) logMark((uint8_t)(1 << (r / LC_ROWS)));
@@ -3144,7 +3203,7 @@ static uint8_t afrPg = 0; static uint32_t afrPgAt = 0;                          
 static int afrPgRows() { return min(AF_ROWS, AMR - afrPg * AF_ROWS); }
 static int8_t afrSelR = -1, afrSelC = -1; static uint32_t afrSelAt = 0;                                                // a cell picked by a tap or a drag: its numbers show for 5 s
 static const float AF_ST[8][4] = {{10.5f, 210, 40, 60}, {11.5f, 225, 70, 55}, {12.8f, 215, 150, 40}, {14.0f, 70, 190, 110}, {14.7f, 40, 175, 120}, {15.6f, 40, 130, 200}, {16.5f, 70, 90, 220}, {18.0f, 110, 70, 210}};
-static void afrRgb(float v, int* o) {                            // the app's colour scale: rich (red) ... 14.7 (green) ... lean (violet)
+static void afrRgb(float v, int* o) {                            // v: petrol scale (AFR x afrEq()); the app's colour scale: rich (red) ... 14.7 (green) ... lean (violet)
   if (v <= AF_ST[0][0]) { for (int j = 0; j < 3; j++) o[j] = (int)AF_ST[0][j + 1]; return; }
   for (int i = 1; i < 8; i++) if (v <= AF_ST[i][0]) {
     float k = (v - AF_ST[i - 1][0]) / (AF_ST[i][0] - AF_ST[i - 1][0]);
@@ -3156,7 +3215,7 @@ static void afrRgb(float v, int* o) {                            // the app's co
 static uint16_t afrCellCol(int r, int c, bool& dark) {           // a cell: the colour of its average, the more samples the more solid (as on the app); empty = a dark chip of the theme. dark: the colour is bright, its number is written dark
   int e[3] = {(TA.panel2.r + TA.line.r + 1) / 2, (TA.panel2.g + TA.line.g + 1) / 2, (TA.panel2.b + TA.line.b + 1) / 2};
   uint32_t n = amN[r][c]; dark = false; if (!n) return C((uint8_t)e[0], (uint8_t)e[1], (uint8_t)e[2]);
-  float k = fminf(1.0f, 0.45f + n / 10.0f); int a[3]; afrRgb(amSum[r][c] / n, a);
+  float k = fminf(1.0f, 0.45f + n / 10.0f); int a[3]; afrRgb(amSum[r][c] / n * afrEq(), a);      // (coloured by lambda: green sits at the chosen fuel's ratio)
   for (int j = 0; j < 3; j++) a[j] = (int)lroundf(e[j] + (a[j] - e[j]) * k);
   dark = a[0] * 299 + a[1] * 587 + a[2] * 114 > 105000;
   return C((uint8_t)a[0], (uint8_t)a[1], (uint8_t)a[2]);
@@ -3177,7 +3236,7 @@ static void afrMap(bool rok, float rpm) {
   float fr_ = live ? axPos(amYs, AMR, rpm) : 0, fc_ = live ? axPos(AXS, AMC, tps) : 0; int lr = live ? (int)(fr_ + 0.5f) : -1, lc = live ? (int)(fc_ + 0.5f) : -1;
   bool sel = afrSelR >= 0 && (uint32_t)(millis() - afrSelAt) < 5000;
   if (!bandY0) {                                                 // once per frame: the page follows the rpm (it turns when the engine is well inside the next page's rows), not while a picked cell shows or for 15 s after a tap on the page chip
-    if (afrPgAt && (uint32_t)(millis() - afrPgAt) >= 15000) afrPgAt = 0;
+    if (afrPgAt && (int32_t)(millis() - afrPgAt) >= 15000) afrPgAt = 0;
     if (live && !sel && !afrPgAt && (fr_ < afrPg * AF_ROWS - 0.75f || fr_ > afrPg * AF_ROWS + AF_ROWS - 0.25f)) afrPg = (uint8_t)(lr / AF_ROWS);
   }
   char b[56], u[12], v1[12], v2[12], v3[12];
@@ -3191,7 +3250,7 @@ static void afrMap(bool rok, float rpm) {
     char t[12]; if (rok) fmtThou(t, sizeof t, (int)rpm); else strcpy(t, "--");
     char w[8]; if (ot) snprintf(w, sizeof w, "%d%%", (int)lroundf(tps)); else strcpy(w, "--");
     snprintf(b, sizeof b, "%s rpm  TPS %s", t, w); txt(F_US, b, 18, 68, T.text);
-    if (live && oa) { fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, kd == AK_CMD ? "CMD %s" : "AFR %s", v1); txt(F_US, b, AF_PX - 5, 68, afr >= 14.2f && afr <= 15.2f ? T.good : T.text, AL_R); }
+    if (live && oa) { fmtv(v1, sizeof v1, afr, 1); snprintf(b, sizeof b, kd == AK_CMD ? "CMD %s" : "AFR %s", v1); txt(F_US, b, AF_PX - 5, 68, afr * afrEq() >= 14.2f && afr * afrEq() <= 15.2f ? T.good : T.text, AL_R); }
   }
   rr(AF_PX, 58, AF_PW, 13, 6, T.panel, T.line); snprintf(b, sizeof b, "%d/%d", afrPg + 1, AF_PGS); txt(F_US, b, AF_PX + AF_PW / 2, 68, T.text, AL_C);
   { bool on = afrRec; rr(256, 58, 47, 13, 6, on ? T.panel : T.dark, on ? T.hot : T.line);
@@ -3447,7 +3506,7 @@ static void gDefs(GSer* s, int& n) {
   switch (gsel) {
     case 0: n = 2; s[0] = GSer{GC_RPM, k0, 0, (float)(ringMaxK() * 1000), S_GRPM, "", 0}; s[1] = GSer{GC_SPD, k1, 0, 200, S_SPEED, "km/h", 0}; break;
     case 1: n = 3; s[0] = GSer{GC_COOL, colorful ? k0 : c1, 20, 140, S_COOLANT, DEGC, 0}; s[1] = GSer{GC_OIL, colorful ? k1 : k2, 20, 140, S_OIL, DEGC, 0}; s[2] = GSer{GC_INT, colorful ? k2 : k3, 20, 140, S_INTAKE, DEGC, 0}; break;
-    case 2: n = 2; s[0] = GSer{GC_AFR, k0, 10, 20, S_AFR, "", 1}; s[1] = GSer{GC_STFT, k1, -25, 25, S_STFT, "%", 1}; break;
+    case 2: n = 2; s[0] = GSer{GC_AFR, k0, 10 / afrEq(), 20 / afrEq(), S_AFR, "", 1}; s[1] = GSer{GC_STFT, k1, -25, 25, S_STFT, "%", 1}; break;
     default: n = 1; s[0] = GSer{GC_BATT, k0, 10, 16, S_BATT, "V", 1}; break;
   }
 }
@@ -3479,16 +3538,17 @@ static void chartRender(const GSer* s, int n) {
     thY[thN] = gTh(s, 100); thC[thN] = T.warn; snprintf(thT[thN], 24, "%s 100", EN[S_COOLANT]); thN++;
     thY[thN] = gTh(s, 120); thC[thN] = T.hot; snprintf(thT[thN], 24, "%s 120", EN[S_OIL]); thN++;
   }
-  else if (gsel == 2) { thY[thN] = gTh(s, 14.7f); thC[thN++] = T.good; }
+  else if (gsel == 2) { thY[thN] = gTh(s, afrSt()); thC[thN++] = T.good; }
   else { thY[thN] = gTh(s, 12.0f); thC[thN++] = T.warn; }
   for (int r = 0; r <= 4; r++) hl(CP_X, CP_Y + r * (CP_H - 1) / 4, CP_W, T.grid);
   for (int t = 0; t < thN; t++) for (int x = 0; x < CP_W; x += 8) fr(CP_X + x, CP_Y + thY[t], min(5, CP_W - x), 1, thC[t]);
   if (CP_Y + CP_H <= bandY0 || CP_Y >= bandY1) return;
   for (int k = 0; k < n; k++) {
+    int yn = 0; bool on = gYAt(k, 0, x0f, dxp, cnt, yn);                                 // (the right end of a column is the left end of the next one)
     for (int X = 0; X < CP_W; X++) {
-      int ya, yb;
-      if (!gYAt(k, X, x0f, dxp, cnt, ya)) continue;
-      if (!gYAt(k, X + 1, x0f, dxp, cnt, yb)) yb = ya;
+      int ya = yn, yb; const bool was = on; on = gYAt(k, X + 1, x0f, dxp, cnt, yn);
+      if (!was) continue;
+      yb = on ? yn : ya;
       int lo = max(0, min(ya, yb)), hi = min(CP_H - 2, max(ya, yb));
       if (k == 0 && hi + 2 < CP_H) frA(CP_X + X, CP_Y + hi + 2, 1, CP_H - hi - 2, T.acc, 34);
       fr(CP_X + X, CP_Y + lo, 1, hi - lo + 2, s[k].col);
@@ -4094,6 +4154,13 @@ static const int S2_Y0 = 32, S2_H = 32, S2_N = 5, S2_CY0 = 197, S2_CY1 = 218, S2
 struct S2Chip { StrId id; int x, y, w; };
 static const S2Chip S2C_K[4] = {{S_TESTALERT, 9, S2_CY0, 148}, {S_RESETPK, 163, S2_CY0, 148}, {S_COLORFUL, 9, S2_CY1, 148}, {S_DEMO, 163, S2_CY1, 148}};     // K-line mode: no CRP sensor
 static const S2Chip S2C_C[5] = {{S_TESTALERT, 9, S2_CY0, 96}, {S_RESETPK, 112, S2_CY0, 96}, {S_CRPCAL, 215, S2_CY0, 96}, {S_COLORFUL, 9, S2_CY1, 148}, {S_DEMO, 163, S2_CY1, 148}};   // car mode
+static const S2Chip S2C_F[6] = {{S_TESTALERT, 9, S2_CY0, 96}, {S_RESETPK, 112, S2_CY0, 96}, {S_CRPCAL, 215, S2_CY0, 96}, {S_COLORFUL, 9, S2_CY1, 96}, {S_DEMO, 112, S2_CY1, 96}, {S_COUNT, 215, S2_CY1, 96}};   // v1.5.5: OBD-II, not a diesel: + the AFR fuel (S_COUNT: ASCII text)
+static const S2Chip* s2Chips(int& n) { if (linkMode == 1) { n = 4; return S2C_K; } if (linkMode || vehDiesel()) { n = 5; return S2C_C; } n = 6; return S2C_F; }
+static void fuelNext() {                                             // the next fuel: what is on the screens as an AFR moves to its scale at once; the log follows in logVehicleCheck()
+  const float o = afrSt(); fuelSel = (uint8_t)((fuelSel + 1) % FU_N); fuelAt = millis(); const float k = afrSt() / o;
+  for (int m = 0; m < 2; m++) for (int i = 0; i < gCnt[m]; i++) if (gH[GC_AFR][m][i] != -32768) gH[GC_AFR][m][i] = (int16_t)lroundf(gH[GC_AFR][m][i] * k);
+  gLast[GC_AFR] *= k; afrO2f *= k; if (demoMode) logRamClear(); saveSoon();
+}
 static void setup2Row(int i) {
   int y = S2_Y0 + i * S2_H, h = S2_H; char b[16]; if (offBand(y, y + h)) return;
   switch (i) {
@@ -4107,8 +4174,8 @@ static void setup2Row(int i) {
 static void drawSetup2() {
   subHeader(S_SETUP2, S_COUNT, false);
   for (int i = 0; i < S2_N; i++) setup2Row(i);
-  const S2Chip* cs = linkMode == 1 ? S2C_K : S2C_C; int ncs = linkMode == 1 ? 4 : 5;
-  for (int i = 0; i < ncs; i++) chipId(cs[i].id, cs[i].x, cs[i].y, cs[i].w, S2_CH, (cs[i].id == S_COLORFUL && colorful) || (cs[i].id == S_DEMO && demoMode));
+  int ncs; const S2Chip* cs = s2Chips(ncs);
+  for (int i = 0; i < ncs; i++) if (cs[i].id == S_COUNT) { char b[20]; snprintf(b, sizeof b, "AFR %s", FU_NM[fuelSel]); chipS(b, cs[i].x, cs[i].y, cs[i].w, S2_CH, false); } else chipId(cs[i].id, cs[i].x, cs[i].y, cs[i].w, S2_CH, (cs[i].id == S_COLORFUL && colorful) || (cs[i].id == S_DEMO && demoMode));
 }
 static void demoSet(bool on) {                                       // SETUP 2: the simulated car on / off. The trip, the log, the graph and this drive's peaks start clean both ways
   if (on == demoMode) return;
@@ -4125,12 +4192,13 @@ static void startTestAlert();
 static void tapSetup2(int x, int y, bool first) {
   if (first) {
     if (hitBack(x, y)) { savePrefs(); nav(PG_SETUP); return; }
-    const S2Chip* cs = linkMode == 1 ? S2C_K : S2C_C; int ncs = linkMode == 1 ? 4 : 5;
+    int ncs; const S2Chip* cs = s2Chips(ncs);
     for (int i = 0; i < ncs; i++) if (hit(x, y, cs[i].x, cs[i].y, cs[i].w, S2_CH)) {
       if (cs[i].id == S_DEMO) demoSet(!demoMode);
       else if (cs[i].id == S_TESTALERT) startTestAlert();
       else if (cs[i].id == S_RESETPK) { peaksClear(pkA); peaksClear(pkD); pkDirty = true; savePrefs(); }
       else if (cs[i].id == S_CRPCAL) nav(PG_CRP);
+      else if (cs[i].id == S_COUNT) fuelNext();
       else { colorful = !colorful; saveSoon(); }
       return;
     }
@@ -5203,7 +5271,19 @@ static float rpmFollow() {                                      // once per fram
   float r = v + clampf(rsSlope * h, -RS_CAP, RS_CAP);
   return r < 0 ? 0 : r;
 }
+static bool wasTouched = false;                                 // the finger was down at the last look (pollTouch)
+#ifndef UPD_BUILD
+static uint8_t tabKey() {                                       // the pages with the tab bar: rows 200 .. 239 are the tab bar and nothing else, so they depend only on the active tab and the language
+  if (alertOn != AK_NONE) return 0;
+  int t; switch (scr) {
+    case PG_DASH: t = 0; break; case PG_DATA: case PG_ALL: case PG_LOG: t = 1; break; case PG_GRAPH: t = 2; break; case PG_TRIP: case PG_PEAKS: t = 3; break;
+    case PG_CODES: case PG_STATUS: case PG_FREEZE: case PG_ECU: t = 4; break; case PG_SETUP: t = 5; break; default: return 0;
+  }
+  return (uint8_t)(2 + t * 2 + (thai ? 1 : 0));
+}
+#endif
 static void renderFrame() {
+  static bool cut = false;                                      // the last frame was given up for a finger: this one is drawn to the end, whatever the touch chip says
   uiNow = snapNow = millis();                                   // one consistent snapshot of the car data for all bands
   memcpy(pvS, pv, sizeof pv); memcpy(psupS, psup, sizeof psup); memcpy(pageS, page, sizeof page);
   snapOn = true;
@@ -5212,7 +5292,13 @@ static void renderFrame() {
   if (scr == PG_ALL) { int oN = allN, oP = allPg; allBuild(); if (allN != oN || allPg != oP) updateWants(); }
   if (wantsDirty) { wantsDirty = false; updateWants(); }
 #endif
-  for (int b = 0; b < NBAND; b++) {
+  bool stop = false;
+  for (int b = 0; b < NBAND && !stop; b++) {
+#ifndef UPD_BUILD
+    const uint8_t key = b * BAND_H >= 200 ? tabKey() : 0;
+    if (key && bandHashOk[b] && bandKey[b] == key) continue;    // v1.5.5: the tab bar is on the panel already
+    bandKey[b] = key;
+#endif
     bandY0 = b * BAND_H; bandY1 = bandY0 + BAND_H;
 #ifdef UPD_BUILD
     fillBand(T.bg);
@@ -5221,7 +5307,9 @@ static void renderFrame() {
 #endif
     drawScene();
     presentBand(b);
+    if (!cut && !wasTouched && b < NBAND - 1 && ts.tirqTouched() && ts.touched()) stop = true;      // v1.5.5: a finger has landed: what it does comes first (loop: pollTouch, then a whole new frame)
   }
+  cut = stop; if (stop) redraw = true;
   snapOn = false;
 }
 
@@ -5266,10 +5354,12 @@ static void handleTouch(int x, int y, bool first) {
 }
 
 // ---------- touch (shared by the gauge and the updater) ----------
+static uint32_t touchAt = 0;                                           // the last contact
 static void pollTouch(uint32_t now) {
-  static bool wasTouched = false; static uint32_t repAt = 0;
+  static uint32_t repAt = 0;
   bool t = ts.tirqTouched() && ts.touched();
   if (t) {
+    touchAt = now;
     TS_Point p = ts.getPoint();
     int x = constrain(map(p.x, 200, 3700, 1, 320), 0, 319), y = constrain(map(p.y, 240, 3800, 1, 240), 0, 239);
     if (flipScr) { x = 319 - x; y = 239 - y; }                       // the touch layer turns with the glass
@@ -5278,7 +5368,7 @@ static void pollTouch(uint32_t now) {
       if (screenOff) { screenOff = false; applyBright(); } else handleTouch(x, y, true);
     } else if ((int32_t)(now - repAt) >= 0) { repAt = now + 110; if (!screenOff) handleTouch(x, y, false); }
   }
-  wasTouched = t;
+  wasTouched = t || (wasTouched && now - touchAt < 30);                // v1.5.5: a finger is gone after 30 ms without contact: a short loss of pressure is not a second tap
 }
 static void initPanel() {
   tft.init(); tft.setRotation(flipScr ? 3 : 1); tft.setSwapBytes(true); applyInvert(); tft.fillScreen(0); invalidatePanel();
@@ -5339,17 +5429,24 @@ void setup() {
 #endif
 }
 
+// v1.5.5: everything that writes to the flash by itself (both cores stand still meanwhile): one write per pass, right after a finished frame, and not while the owner is touching the screen (put off for 5 s at most)
+static void flashStep(uint32_t now) {
+  static uint32_t holdAt = 0;
+  if (touchAt && now - touchAt < 800 && !logNow) { if (!holdAt) holdAt = now | 1; if ((int32_t)(now - holdAt) < 5000) return; }
+  holdAt = 0;
+  static uint32_t lpAt = 0; static bool lpOnce = false;                                                     // v1.4.6: the learned PIDs: 10 s after the first change, then at most once a minute
+  if (protoDirty) { protoDirty = false; savePrefs(); }
+  else if (lpDirty && (int32_t)(now - lpDirtyAt) > 10000 && (!lpOnce || now - lpAt > 60000u)) { lpOnce = true; lpAt = now; lpSave(); }
+  else if (prefsDirty && now - prefsAt > 1500) { prefsDirty = false; savePrefs(); }
+  else if (pkDirty && now - pkSaved > 60000u) { pkDirty = false; pkSaved = now; savePrefs(); }
+  else logSaveTick();
+}
+
 void loop() {
   uint32_t now = millis();
   pollTouch(now);
 
   if (vinNew) { vinNew = false; vinApply(); }
-  if (protoDirty) { protoDirty = false; savePrefs(); }
-  { static uint32_t lpAt = 0; static bool lpOnce = false;                                                     // v1.4.6: the learned PIDs: 10 s after the first change, then at most once a minute
-    if (lpDirty && (int32_t)(now - lpDirtyAt) > 10000 && (!lpOnce || now - lpAt > 60000u)) { lpOnce = true; lpAt = now; lpSave(); } }
-  if (prefsDirty && now - prefsAt > 1500) { prefsDirty = false; savePrefs(); }
-  if (pkDirty && now - pkSaved > 60000u) { pkDirty = false; pkSaved = now; savePrefs(); }
-  logSaveTick();
   updLoop(now);
 
   static uint32_t tSim = 0, tUI = 0, tGraph = 0; static int lastLs = -1;
@@ -5361,8 +5458,9 @@ void loop() {
     if (scr == PG_SPLASH && now - splashAt > splashMs()) { if (firstRun) savePrefs(); nav(PG_DASH); }
   }
   if (now - tGraph >= 1000) { tGraph = now; graphSample(); }
-  static uint32_t seenSeq = 0; bool fresh = dataSeq != seenSeq && now - tUI >= 12 && scr != PG_SPLASH;      // new RPM / speed: the next frame goes out within 12 ms, whatever the 33 ms beat says
-  if (!screenOff && (redraw || fresh || now - tUI >= 33)) { tUI = now; seenSeq = dataSeq; redraw = false; renderFrame(); }
+  static uint32_t seenSeq = 0; bool fresh = dataSeq != seenSeq && now - tUI >= 12 && scr != PG_SPLASH;      // a new reading of something on screen: the next frame goes out within 12 ms, whatever the 33 ms beat says
+  if (screenOff) flashStep(now);
+  else if (redraw || fresh || now - tUI >= 33) { tUI = now; seenSeq = dataSeq; redraw = false; renderFrame(); if (!redraw) flashStep(millis()); }
   delay(1);
 }
 #endif
