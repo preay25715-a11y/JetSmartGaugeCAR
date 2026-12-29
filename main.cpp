@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.9: Honda K-line page: "Set O2" + a tap on a raw byte marks the byte of the O2 sensor (NVS o2t / o2i; "Clear O2" clears it): volts = byte x 5 / 256 (an assumption) feed the narrow band estimate, so AFR "~O2" shows on the Dash, the Data page and in the AFR log; the picked table has its own place in the polling. No pick: the K wire timing is that of v1.5.8.
 // v1.5.8: Honda K-line, table 0x17 (EXPERIMENTAL): battery, injector pulse and ignition advance are decoded too (guessed scales); K-line Data page: every live reading first, then trip / peaks; Dash: the ring centre steps speed -> trip km (K-line) / CRP volts -> AFR only (the "any reading" centre of v1.5.7 is gone), the 6 tiles stay free.
 // v1.5.7: Dash: a tap on the ring steps the centre through every reading the vehicle reports (speed, CRP volts / trip km, AFR, then the list of the tiles), with its name and unit under it; wide numbers take a smaller font. A Honda ECU gives no lambda, so no AFR there. The app is told speed for the new readings.
 // v1.5.6: Honda K-line (EXPERIMENTAL): table 0x11 empty but the scan found table 0x17 with 19+ bytes: RPM, coolant and throttle are read live from table 0x17 (the rest stays "--"); the K-line page says "table 11 is empty" instead of "check K wire" when the ECU does answer.
@@ -64,7 +65,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.8"
+#define FW_VERSION "v1.5.9"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -1200,11 +1201,35 @@ static int klSend(uint8_t mt, const uint8_t* d, int dl, uint8_t* r, uint32_t tmo
   if (sum || r[0] != (mt & 0x0F)) return 0;                          // checksum or reply type wrong
   return len;
 }
+// v1.5.9: the O2 sensor byte, picked by the owner on the K-line page (no Honda table layout names it): its volts go where the narrow band sensor of an OBD-II car goes (PID 14), so the AFR estimate
+// (AK_O2, "~O2") works everywhere. Scale: byte x 5 / 256 V, as the other sensor voltages of these tables (an assumption for this one).
+static volatile uint16_t klO2 = 0;                                   // table << 8 | byte index (one word: both cores use it), 0 = not picked (NVS: o2t, o2i)
+static volatile bool klO2Pick = false;                               // the page waits for a tap on a byte
+static volatile uint32_t klO2At = 0, klO2Ask = 0; static volatile float klO2V = 0;   // the last valid reading: when (0 = none) / volts; the last look at the table
+static volatile uint8_t klO2Miss = 0;                                // looks in a row without that byte (no answer / a short table)
+static void klO2Set(uint16_t w) { klO2 = w; klO2At = 0; klO2Miss = 0; psup[0x14] = false; }
+static bool klO2Fresh() { return klO2 && klO2At && notOld(millis() - klO2At, 2000); }
+static uint8_t klO2Tab() {                                           // the table that has its own place in the polling (0 = none): the picked one; while the owner is looking for the byte, the one on screen
+  if (klO2Pick) { uint8_t c = klVwCnt; return c && klSt != 2 ? klVwT[klVwSel % c] : 0; }
+  return (uint8_t)(klO2 >> 8);
+}
+static bool klO2Due() { return klO2Tab() && millis() - klO2Ask >= (klO2Miss >= 4 ? 3000u : 160u); }      // about 5 times a second; an ECU without this table: every 3 s
+static void klO2Feed(uint8_t t, const uint8_t* d, int n) {           // every table answer (n < 0: none) passes here
+  if (t != klO2Tab()) return;
+  const uint32_t now = millis(); const uint16_t w = klO2; klO2Ask = now;
+  if (klO2Pick || demoMode || linkMode != 1) return;
+  const int i = w & 255; if (i >= n) { if (klO2Miss < 255) klO2Miss = klO2Miss + 1; return; }      // no answer, or a table too short
+  klO2Miss = 0; const float v = d[i] * 5 / 256.0f; if (v > 1.5f) return;      // FF = not available; more than a narrow band sensor gives
+  if (klO2At && now - klO2At < 150) return;                          // (table 0x11 / 0x17 come faster: the smoothing of the estimate counts readings)
+  klO2V = v; klO2At = now ? now : 1;
+  if (linkState == 2) { putVal(0x14, v, now); psup[0x14] = true; }
+}
+static void klO2Age() { if (!demoMode && psup[0x14] && !klO2Fresh()) psup[0x14] = false; }      // nothing valid for 2 s, or the pick was cleared: not available
 static int klTable(uint8_t t, uint8_t* out, int cap, uint32_t tmo = 350) {   // the data bytes of one table (after "71 tt"); -1 = no answer
   uint8_t d[2] = {0x71, t}, r[44];
   int n = klSend(0x72, d, 2, r, tmo);
-  if (n < 5 || r[2] != 0x71 || r[3] != t) return -1;
-  int m = n - 5; if (m > cap) m = cap;
+  if (n < 5 || r[2] != 0x71 || r[3] != t) { klO2Feed(t, r, -1); return -1; }
+  int m = n - 5; klO2Feed(t, r + 4, m); if (m > cap) m = cap;
   memcpy(out, r + 4, m); return m;
 }
 static bool klDecode(const uint8_t* v, int n, KlLive& o) {           // table 0x11 (community layout, as in the Jet_HONDA_APP); unconfirmed on most models
@@ -1484,13 +1509,17 @@ static void klServeReq() {                                           // the code
   }
   if (listenWant) listenSt = 4;                                      // the CAN listen page has nothing to listen to here
 }
+static void klO2Poll() {                                             // the extra read of the O2 table between the live ones; its misses never count for the link
+  uint8_t o[40]; const uint8_t t = klO2Tab(); int m = t ? klTable(t, o, sizeof o, 120) : -1;
+  if (m >= 0) for (int i = 0; i < klVwCnt; i++) if (klVwT[i] == t) klVwPut(i, o, m);
+}
 static void klRun() {                                                // obdTask: this is the whole link while the K-line mode is on
   linkDown(); reconnectReq = false; klSt = 0; linkState = 1;
   bool linked = false; int misses = 0; uint16_t rn = 0; uint32_t tRate = millis();
   bool vw = false, vUp = false, vHad = false; int vi = 0, vMiss = 0; uint16_t vRn = 0; klVwOn = false;   // v1.4.9: the raw table viewer (table 0x11 empty, the scan found data)
   bool t17 = false; int tMiss = 0; uint32_t tN = 0, t11At = 0;       // EXPERIMENTAL: live from table 0x17 / misses in a row / reads done / the last look at table 0x11
   while (linkMode == 1 && !reconnectReq) {
-    mfbPoll();
+    mfbPoll(); klO2Age();
     uint32_t now = millis();
     if (t17 && (mfbActive() || demoMode)) { t17 = false; klRate = 0; if (klSt == 4) { klSt = 3; linkState = 1; } }   // the app / DEMO: out of the table 0x17 state (klSt 2: the app just read a live table 0x11 through us)
     if (mfbActive()) {                                               // the Jet Honda APP has the line: answer it, keep off the K wire, count what it reads
@@ -1516,6 +1545,7 @@ static void klRun() {                                                // obdTask:
       now = millis(); if (now - tRate >= 1000) { klRate = rn; rn = 0; tRate = now; }
       vTaskDelay(15);
       if (tMiss || klAbort()) continue;
+      if (klO2Due()) { klO2Poll(); vTaskDelay(15); if (klAbort()) continue; }      // v1.5.9: the O2 table has its own place
       if (now - t11At >= 5000) {                                     // a table 0x11 with data always wins
         uint8_t t[24]; KlLive lv; int m = klTable(0x11, t, sizeof t); klLastN = (int16_t)m; t11At = millis();
         if (demoMode || linkMode != 1) continue;
@@ -1530,6 +1560,7 @@ static void klRun() {                                                // obdTask:
       continue;
     }
     if (vw) {                                                        // v1.4.9: the data tables round-robin, one request each pass (the ECU stays awake), the latest bytes kept
+      if (klO2Due()) { klO2Poll(); vTaskDelay(15); if (klAbort()) continue; }
       uint8_t o[40]; int c = klVwCnt; if (vi >= c) vi = 0;
       int n = c ? klTable(klVwT[vi], o, sizeof o) : -1;
       if (n >= 0) { klVwPut(vi, o, n); vHad = true; }
@@ -1577,6 +1608,7 @@ static void klRun() {                                                // obdTask:
       if (++misses >= 4) { linked = false; linkState = 1; klSt = 3; klRate = 0; continue; }   // 4 requests in a row without a usable answer: wake the ECU again
       vTaskDelay(20);
     }
+    if (good && klO2Due() && !klAbort()) { vTaskDelay(15); klO2Poll(); }        // v1.5.9 (never due when the byte is in table 0x11 itself)
     now = millis(); if (now - tRate >= 1000) { klRate = rn; rn = 0; tRate = now; }
     vTaskDelay(1);
   }
@@ -2599,7 +2631,9 @@ static void gridBuild() {
   gridN = 0;
   if (live) {
     int base = linkMode == 1 ? NHX : 16;
-    for (int i = 0; i < base; i++) { DTile t; dtileOf(i, t); if (!filter || srcSupported(t.src)) gridAdd(t); }
+    for (int i = 0; i < base; i++) { DTile t;
+      if (i == 6 && linkMode == 1 && !demoMode && psup[0x14]) { metTile(MI_AFR, t); gridAdd(t); for (const DTile& x : XT) if (x.src == 0x14) gridAdd(x); }      // v1.5.9: the picked O2 byte: the AFR estimate and the volts
+      dtileOf(i, t); if (!filter || srcSupported(t.src)) gridAdd(t); }
     if (linkMode != 1) {
       for (int m = 0; m < NMET; m++) if (metSupported(m)) { DTile t; metTile(m, t); gridAdd(t); }
       for (int i = 0; i < NXT; i++) if (srcSupported(XT[i].src) && !crpRaw(XT[i].src)) gridAdd(XT[i]);
@@ -2712,6 +2746,7 @@ static void loadPrefs() {
   thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
   shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80);
   dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0;      /* (v1.5.7 could store any reading, 3 + its number: speed) */ tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); spdCal = prefs.getInt("spdcal", 1000); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0); fuelSel = prefs.getUChar("fuel", 0);
+  { const uint8_t o2 = prefs.getUChar("o2t", 0); klO2 = o2 ? (uint16_t)(o2 << 8 | prefs.getUChar("o2i", 0)) : 0; }
 #ifdef TFT_INVERSION_ON
   invScreen = prefs.getBool("inv", true);                    // ST7789 boards normally need the inversion on
 #else
@@ -2767,6 +2802,7 @@ static void savePrefs() {
   svInt("nvmap", nvmap); svBytes("vmap", vmap, sizeof vmap);
   svUChar("conn", connSel); svUChar("lmode", linkMode); svUChar("canpin", canPinSel);
   if (fuelSel || prefs.isKey("fuel")) svUChar("fuel", fuelSel);                 // (petrol from the start: no key at all, the store stays as it was)
+  const uint16_t o2 = klO2; if (o2 || prefs.isKey("o2t")) { svUChar("o2t", (uint8_t)(o2 >> 8)); svUChar("o2i", (uint8_t)o2); }      // (no key at all until the O2 byte is picked)
   svBytes("pkall", &pkA, sizeof pkA);
   if (prefs.isKey("theme")) prefs.remove("theme"); if (prefs.isKey("uproto")) prefs.remove("uproto");     // v1.5.0: the keys of the removed theme / bus pickers go (isKey first: no NVS error for a missing key)
   prefs.end();
@@ -2845,7 +2881,7 @@ static void carName(char* d, size_t n) {                    // the vehicle for t
   else snprintf(d, n, "%s", carBuf);
 }
 static void logSaveNow();
-static void goPage(Page p) { if (scr == PG_LOG && p != PG_LOG) logSaveNow(); scr = p; redraw = true; updateWants(); }
+static void goPage(Page p) { if (scr == PG_LOG && p != PG_LOG) logSaveNow(); klO2Pick = false; scr = p; redraw = true; updateWants(); }
 // =====================================================================================
 //  Pages, part 1: top bar, dashboard, data, all PIDs, graph, trip, peaks   (layouts, fonts and touch areas are those of the web preview)
 // =====================================================================================
@@ -4391,6 +4427,7 @@ static void tapCrpCalib(int x, int y, bool first) {
 // ---------- bus page (v1.3.0) ----------
 static void connSet(uint8_t c) {                                     // v1.5.4: an entry of the CONNECT page (was linkModeSet(): OBD-II <-> Honda K-line <-> the YAMAHA modes)
   if (c >= CN_N) c = CN_AUTO;
+  klO2Pick = false;                                                 // v1.5.9: leaving the K-line page by a connection chip ends the O2 pick mode too
   const uint8_t m = CN_LM[c], old = connSel;
   if (c == old && m == linkMode) return;
   auto obd = [](uint8_t k) { return k == CN_AUTO || k == CN_OK || k == CN_OC; };
@@ -4407,6 +4444,17 @@ static void connSet(uint8_t c) {                                     // v1.5.4: 
   logVehicleChanged(true);                                         // v1.5.2: the log stays until the other link has found its vehicle
   savePrefs(); updateWants(); redraw = true;
 }
+static const uint16_t KL_CYAN = 0x07FF;                              // the picked O2 byte
+static const int O2C_X = 84, O2C_W = 62;                             // the "Set O2" chip in the ECU ID row
+static bool klO2Chip() { return klO2 || klO2Pick || (klSt == 2 ? klT11n >= 14 : klScanDone && klVwCnt); }     // there are bytes to pick from, or a pick to clear
+static int klT11X(const uint8_t* t, int from, int i) { char q[32]; hexBytes(q, sizeof q, t + from, i - from); if (i > from) strcat(q, " "); return 18 + textW(F_UM, q); }     // x of byte i in a row of the live table that starts with byte "from"
+static void klT11Row(const uint8_t* t, int from, int n, int by) {    // up to 9 bytes of the live table 0x11, the picked one in its colour
+  char b[32]; const uint16_t w = klO2; const int k = (w >> 8) == 0x11 ? (w & 255) : -1;
+  if (k < from || k >= from + n) { hexBytes(b, sizeof b, t + from, n); txt(F_UM, b, 18, by, T.text); return; }
+  if (k > from) { hexBytes(b, sizeof b, t + from, k - from); txt(F_UM, b, 18, by, T.text); }
+  hexBytes(b, sizeof b, t + k, 1); txt(F_UM, b, klT11X(t, from, k), by, KL_CYAN);
+  if (k + 1 < from + n) { hexBytes(b, sizeof b, t + k + 1, from + n - k - 1); txt(F_UM, b, klT11X(t, from, k + 1), by, T.text); }
+}
 static void drawKline() {
   subHeader(S_KLINE, S_OBD2, true);
   char b[48]; bool up = klSt == 2, x17 = klSt == 4 && !demoMode && !mfbActive();     // x17: EXPERIMENTAL, live from table 0x17
@@ -4422,8 +4470,7 @@ static void drawKline() {
   else { int16_t ln = klLastN; if (ln >= 0) snprintf(b, sizeof b, "n=%d", (int)ln); txt(F_UM, ln == -1 ? "none" : ln >= 0 ? b : "--", 303, 78, ln == -2 ? T.dim : T.warn, AL_R); }   // v1.4.7: why the live table is not taken (no answer / its length)
   uint8_t n = klT11n; uint8_t t[24]; memcpy(t, klT11, sizeof t);
   if (n >= 14 && up) {
-    hexBytes(b, sizeof b, t, n > 9 ? 9 : n); txt(F_UM, b, 18, 96, T.text);
-    if (n > 9) { hexBytes(b, sizeof b, t + 9, n > 18 ? 9 : n - 9); txt(F_UM, b, 18, 110, T.text); }
+    klT11Row(t, 0, 9, 96); klT11Row(t, 9, n > 18 ? 9 : n - 9, 110);
   } else if (!up && klScanDone) {                                    // v1.4.8: the table scan: tables with data "Txx:len", sorted, 6 a line, 2 lines
     int tot = klScanCnt, cap = klScanInc ? 11 : 12, sh = tot > cap ? cap - 1 : tot, k = 0, ln = 0; char ln2[2][48] = {"", ""};
     for (int q = 1; q < 256 && k < sh; q++) { int16_t l = klScanLen[q]; if (l > 0) { char it[10]; snprintf(it, sizeof it, "T%02X:%d", q, (int)l); ln = k / 6; if (ln2[ln][0]) strcat(ln2[ln], " "); strcat(ln2[ln], it); k++; } }
@@ -4453,7 +4500,7 @@ static void drawKline() {
     else if (L > 32) snprintf(b, sizeof b, "T%02X n=%d r=%u/s p%d/2", klVwT[s], L, (unsigned)klVwRate, pg + 1); else snprintf(b, sizeof b, "T%02X n=%d r=%u/s", klVwT[s], L, (unsigned)klVwRate);
     txt(F_UM, b, 18, 141, T.accL);
     snprintf(b, sizeof b, "%d/%d", s + 1, (int)vc); txt(F_UM, b, 303, 141, T.dim, AL_R);
-    for (int i = i0; i < L && i < i0 + 32; i++) { char h[4]; snprintf(h, sizeof h, "%02X", d[i]); int k = i - i0; txt(F_UM, h, 18 + (k % 16) * 17, k < 16 ? 157 : 173, ch && d[i] != pd[i] ? T.warn : T.text); }
+    for (int i = i0; i < L && i < i0 + 32; i++) { char h[4]; snprintf(h, sizeof h, "%02X", d[i]); int k = i - i0; txt(F_UM, h, 18 + (k % 16) * 17, k < 16 ? 157 : 173, klO2 == (klVwT[s] << 8 | i) ? KL_CYAN : ch && d[i] != pd[i] ? T.warn : T.text); }
     if (!L) txt(F_UM, "(empty)", 18, 157, T.dim);
     if (gs) {                                                        // battery / injector / ignition: right of the last bytes, if they leave the room
       char q[3][8] = {"--", "--", "--"}; if (g.battOk) snprintf(q[0], 8, "%.1f", g.batt); if (g.injOk) snprintf(q[1], 8, "%.2f", g.inj); if (g.ignOk) snprintf(q[2], 8, "%.1f", g.ign);
@@ -4469,20 +4516,49 @@ static void drawKline() {
   tile(9, 182, 302, 24, 8);
   lab(S_KLECU, LB_TILE, 18, tby(197), T.dim);
   if (klIdN) { uint8_t id[10]; memcpy(id, klId, sizeof id); hexBytes(b, sizeof b, id, klIdN > 8 ? 8 : klIdN); txt(F_UM, b, 303, 198, T.text, AL_R); } else txt(F_UM, "--", 303, 198, T.dim, AL_R);
+  const uint16_t o2 = klO2; const bool pick = klO2Pick;
+  if (klO2Chip()) chipS(pick ? "Cancel" : o2 ? "Clear O2" : "Set O2", O2C_X, 184, O2C_W, 20, pick);
   StrId st = S_KLWAIT; uint16_t col = T.dim;
   if (demoMode) { st = S_DEMO; col = T.warn; } else if (mfbActive()) { st = S_APPLINK; col = T.accL; } else if (klSt == 2 && klRate > 0) { st = S_KLOKMSG; col = T.good; } else if (klSt == 3) { st = S_KLNONE; col = T.warn; }
   tile(9, 210, 302, 26, 8);
-  if (x17) { txt(F_UM, "T17 live (experimental)", 160, 227, T.warn, AL_C); return; }
+  if (pick) { txt(F_UM, up ? "Tap the O2 byte" : "Tap the O2 byte  (n/n: next table)", 160, 227, T.warn, AL_C); return; }
+  if (o2 && !demoMode && !mfbActive() && (up || x17 || klO2Fresh())) {      // the picked byte: volts, and the AFR as the Dash shows it
+    char vt[12] = "--", at[12] = "--"; float a; uint32_t t0; const bool f = klO2Fresh();
+    if (f) snprintf(vt, sizeof vt, "%.2f V", klO2V); if (f && afrRead(a, t0) == AK_O2) snprintf(at, sizeof at, "~%.1f", a);
+    snprintf(b, sizeof b, "O2: T%02X[%d] %s  AFR %s", o2 >> 8, o2 & 255, vt, at); txt(F_UM, b, 160, 227, f ? KL_CYAN : T.warn, AL_C); return;
+  }
+  if (x17) { txt(F_UM, "T17 live (experimental)", 18, 227, T.warn); txt(F_UM, "O2: not picked", 303, 227, T.dim, AL_R); return; }
   if (st == S_KLNONE && klLastN >= 0) {                              // the wire is fine: the ECU does answer table 0x11, but with no usable data ("check K wire" would be the wrong advice)
     if (klLastN) snprintf(b, sizeof b, "ECU answers, but table 11 is short (n=%d)", (int)klLastN); else strcpy(b, "ECU answers, but table 11 is empty (n=0)");
     txt(F_UM, b, 160, 227, col, AL_C); return;
   }
   lab(st, LB_ROW, 160, thai ? 227 : 226, col, AL_C, 290);
 }
+static int klO2Hit(int x, int y) {                                   // the byte under the finger: table << 8 | index, -1 = none (the places are those of drawKline())
+  if (klSt == 2) {                                                   // the live table 0x11: 9 bytes a row
+    const int n = klT11n; uint8_t t[24]; memcpy(t, klT11, sizeof t);
+    if (n < 14 || y < 85 || y >= 115) return -1;
+    const int f = y < 100 ? 0 : 9, e = min(n, f + 9);
+    for (int i = f; i < e; i++) if (x >= klT11X(t, f, i) - 2 && x < klT11X(t, f, i + 1) - 2) return 0x1100 | i;
+    return -1;
+  }
+  const uint8_t c = klVwCnt; if (!c || !klScanDone || y < 146 || y >= 178 || x < 17 || x >= 17 + 16 * 17) return -1;      // the viewer: 16 bytes a row, 17 px each
+  const int s = klVwSel % c, L = klVwN[s], i = (L > 32 ? (klVwPg & 1) * 32 : 0) + (y < 162 ? 0 : 16) + (x - 17) / 17;
+  return i < L ? klVwT[s] << 8 | i : -1;
+}
 static void tapKline(int x, int y, bool first) {
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
   if (hit(x, y, 247, 4, 64, 20)) { connSet(CN_AUTO); return; }
+  if (klO2Chip() && hit(x, y, O2C_X - 4, 181, O2C_W + 8, 27)) {      // v1.5.9: Set O2 -> Cancel; a pick -> cleared
+    if (!klO2Pick && klO2) { klO2Set(0); saveSoon(); } else klO2Pick = !klO2Pick;
+    redraw = true; return;
+  }
+  if (klO2Pick) {
+    const int w = klO2Hit(x, y);
+    if (w >= 0) { afrO2f = 0; klO2Set((uint16_t)w); klO2Pick = false; saveSoon(); redraw = true; return; }
+    if (hit(x, y, 9, 122, 302, 56) && !(x >= 255 && y < 146)) return;      // only a byte, or the "n/n" corner (the next table)
+  }
   uint8_t c = klVwCnt; if (!c || !klScanDone || klSt == 2) return;   // v1.4.9: the raw viewer is on screen
   if (hit(x, y, 9, 122, 302, 56)) { klVwSel = (uint8_t)((klVwSel + 1) % c); klVwPg = 0; redraw = true; }   // the live tile: the next table
   else if (hit(x, y, 9, 210, 151, 26)) { klVwPg = klVwPg ^ 1; redraw = true; }                           // the left half of the status tile: page 1 / 2 (bytes 33..)
