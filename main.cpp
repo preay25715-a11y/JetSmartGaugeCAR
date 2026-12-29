@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.10: SETUP: the BUS page and the VEHICLE page (brand, then model, or Auto from the VIN) are back as in v1.5.3; the CONNECT page of v1.5.4 .. v1.5.9 is gone, with its entries OBD2 K-line, OBD2 CAN bus and Honda CAN bus (all OBD-II automatic now). A saved "conn" becomes "lmode" once; the picked model is NVS "veh", its name is on the top bar; a CAN-only model (D-MAX 1.9 / MU-X 1.9) keeps the K-line wire silent.
 // v1.5.9: Honda K-line page: "Set O2" + a tap on a raw byte marks the byte of the O2 sensor (NVS o2t / o2i; "Clear O2" clears it): volts = byte x 5 / 256 (an assumption) feed the narrow band estimate, so AFR "~O2" shows on the Dash, the Data page and in the AFR log; the picked table has its own place in the polling. No pick: the K wire timing is that of v1.5.8.
 // v1.5.8: Honda K-line, table 0x17 (EXPERIMENTAL): battery, injector pulse and ignition advance are decoded too (guessed scales); K-line Data page: every live reading first, then trip / peaks; Dash: the ring centre steps speed -> trip km (K-line) / CRP volts -> AFR only (the "any reading" centre of v1.5.7 is gone), the 6 tiles stay free.
 // v1.5.7: Dash: a tap on the ring steps the centre through every reading the vehicle reports (speed, CRP volts / trip km, AFR, then the list of the tiles), with its name and unit under it; wide numbers take a smaller font. A Honda ECU gives no lambda, so no AFR there. The app is told speed for the new readings.
@@ -65,7 +66,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.9"
+#define FW_VERSION "v1.5.10"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -98,6 +99,7 @@ static uint32_t rpmZeroAt = 0;
 enum { VF_D = 1, VF_H = 2, VF_T = 4, VF_M = 8, VF_C = 16 };    // diesel, hybrid, turbo, motorcycle, CAN-only car (v1.4.3: the K-line is never tried)
 struct Model { uint8_t brand; const char* name; uint8_t flags; uint8_t tank; uint16_t cc; uint8_t redline; };   // redline in 100 rpm
 static const char* const BRANDS[7] = {"TOYOTA", "HONDA", "ISUZU", "MITSUBISHI", "NISSAN", "MAZDA", "HONDA BIKE"};
+static const int NBRAND = 7;
 static const Model MODELS[] = {
   {0, "VIOS", 0, 42, 1496, 66}, {0, "YARIS", 0, 42, 1197, 66}, {0, "YARIS ATIV", 0, 42, 1197, 66}, {0, "ALTIS", 0, 55, 1798, 66},
   {0, "ALTIS HYBRID", VF_H, 43, 1798, 60}, {0, "CAMRY", 0, 60, 2494, 66}, {0, "CAMRY HYBRID", VF_H, 50, 2487, 60}, {0, "COROLLA CROSS", 0, 47, 1798, 66},
@@ -164,22 +166,17 @@ static const Model MODELS[] = {
   {6, "GOLD WING", VF_M, 21, 1833, 65},
 };
 static const int NMODEL = sizeof(MODELS) / sizeof(MODELS[0]);
+static int vehModel = -1;                        // chosen model (index into MODELS) or -1 = automatic (VIN)
 
 // ---- v1.0.4: screen flip, motorcycle auto detection ----
-static int autoModel = -1;                       // the model of the vehicle (index into MODELS), -1 = not known. v1.5.4: no VEHICLE page any more: only a bike whose VIN code was taught by a pick in an older version has one
+static int autoModel = -1;                       // bike model taught by an earlier pick for this VIN code (-1 = none)
 static bool autoBike = false;                    // the VIN says this is a motorcycle (saved, so the scale is right before the car answers)
 static bool flipScr = false;                     // screen turned 180 degrees (gauge fitted upside down); v1.5.4: no control any more, the saved value is still applied at boot (initPanel) and to the touch
-struct VMap { char c[6]; uint8_t m; };            // VIN characters 4-8 (model / type code) -> model the owner picked for them (versions up to v1.5.3; still looked up)
-static VMap vmap[8]; static int nvmap = 0;
+struct VMap { char c[6]; uint8_t m; };            // VIN characters 4-8 (model / type code) -> model the owner picked for them
+static VMap vmap[8]; static int nvmap = 0, vmapNext = 0;
 static volatile bool vinNew = false;             // a VIN was read: loop() applies it
-static int effModel() { return autoModel; }
-// v1.5.4: the CONNECT page: which link the gauge uses. linkMode follows from it; AUTO and the CAN / K-line entries of OBD-II are all linkMode 0 and differ only in the buses elmInit() may try
-enum : uint8_t { CN_AUTO, CN_HK, CN_HC, CN_YK, CN_YC, CN_OK, CN_OC, CN_N };             // AUTO, Honda K-line, Honda CAN, YAMAHA K-line, YAMAHA CAN, OBD2 K-line, OBD2 CAN (saved as "conn")
-static const uint8_t CN_LM[CN_N] = {0, 1, 0, 2, 3, 0, 0};                                // the linkMode of each
-static volatile uint8_t connSel = CN_AUTO;
-static bool connUsesCan() { return connSel != CN_HK && connSel != CN_YK && connSel != CN_OK; }                   // the K-line entries: the K-line board has the CN1 pins, the CAN pin choice does not count
-static bool connBike() { return connSel == CN_HK || connSel == CN_HC; }                                          // the Honda entries are a motorcycle, whatever the VIN says
-static bool canOnlyCar() { int m = effModel(); return connSel == CN_OC || connSel == CN_HC || (m >= 0 && (MODELS[m].flags & VF_C) != 0); }   // CAN only (OBD2 / Honda CAN bus on the CONNECT page, or a known model that has no K-line): the K-line wire is never driven, so no start-up pulse can reach the ECUs
+static int effModel() { return vehModel >= 0 ? vehModel : autoModel; }
+static bool canOnlyCar() { return vehModel >= 0 && (MODELS[vehModel].flags & VF_C) != 0; }   // the owner picked a car that has CAN only (Isuzu 1.9): the K-line wire is never driven, so no start-up pulse can reach the ECUs
 
 // VIN world-manufacturer codes -> brand (0..5 = a brand above, 100+ = another make that is only named)
 struct Wmi { const char* w; uint8_t brand; };
@@ -502,7 +499,7 @@ static bool kWake() { if (!canWatching) return false; twai_message_t m; if (twai
 static int kReadByte(uint32_t tmo) { uint32_t t0 = millis(); while ((uint32_t)(millis() - t0) < tmo) { if (Serial2.available()) return Serial2.read(); if (kWake()) return -1; vTaskDelay(1); } return -1; }
 static void kPrep() { klClose(); pinMode(KL_TX, OUTPUT); digitalWrite(KL_TX, HIGH); for (int i = 0; i < 11 && !kWake(); i++) vTaskDelay(30); }        // the line rests high for 300 ms before a start (W0)
 static bool kInitFast() {                                        // ISO 14230-4 fast start: K low 25 ms, high 25 ms, then StartCommunication
-  kPrep(); if (kWake()) return false;
+  kPrep(); if (kWake() || canOnlyCar()) return false;
   digitalWrite(KL_TX, LOW); delayMicroseconds(25000); digitalWrite(KL_TX, HIGH); delayMicroseconds(25000);
   klOpen(); kProto = 5; kP3 = K_P3_STD; kP3Ok = 0; kP3Miss = 0; kP3Lock = false; kLast = millis() - 100;
   static const uint8_t sc[1] = {0x81};
@@ -510,10 +507,10 @@ static bool kInitFast() {                                        // ISO 14230-4 
   return o.length() >= 2 && o[0] == 'C' && o[1] == '1';
 }
 static bool kInitSlow(int force) {                               // 5 baud start with address 0x33: the key bytes tell ISO 9141-2 from KWP2000
-  kPrep(); if (kWake()) return false;
+  kPrep(); if (kWake() || canOnlyCar()) return false;
   const uint8_t addr = 0x33;
   digitalWrite(KL_TX, LOW); vTaskDelay(200);                     // start bit
-  for (int i = 0; i < 8; i++) { digitalWrite(KL_TX, ((addr >> i) & 1) ? HIGH : LOW); vTaskDelay(200); if (kWake()) { digitalWrite(KL_TX, HIGH); return false; } }
+  for (int i = 0; i < 8; i++) { digitalWrite(KL_TX, ((addr >> i) & 1) ? HIGH : LOW); vTaskDelay(200); if (kWake() || canOnlyCar()) { digitalWrite(KL_TX, HIGH); return false; } }      // (a CAN-only car was picked meanwhile: the wire is let go at once)
   digitalWrite(KL_TX, HIGH); vTaskDelay(200);                    // stop bit
   klOpen();
   if (kReadByte(700) != 0x55) return false;
@@ -712,7 +709,7 @@ static bool wTryCan(int p) {                 // 6 / 7 = 11 / 29 bit at 500 kbit/
   linkDown(); return false;
 }
 static bool wTryK(int p) {                   // 5 = ISO 14230-4 fast start; 4 / 3 = 5 baud start with that header; 0 = 5 baud start, the key bytes decide (the other header is tried when the first stays silent)
-  if (canPinSel || abortWait()) return false;
+  if (canPinSel || canOnlyCar() || abortWait()) return false;                              // (canOnlyCar: also when the model is picked in the middle of a search)
   bool ok = p == 5 ? kInitFast() : kInitSlow(p == 3 || p == 4 ? p : 0);
   if (!ok) { linkDown(); return false; }
   wUp = true; wProto = kProto;
@@ -732,14 +729,12 @@ static uint32_t kTryAt = 0, kSearchAt = 0;              // v1.4.6: last K-line s
 static bool elmInit() {                      // brings a bus up: the one that worked last time, then CAN (only where frames are flying), then the K-line
   linkDown(); protoNum = 0;
   bool ok = false;
-  static uint8_t cs = 0; const uint8_t cn = connSel; if (cn != cs) { cs = cn; sweepNo = kSweep = 0; }      // another entry of the CONNECT page: a fresh search
-  const bool canOnly = canOnlyCar(), kOnly = cn == CN_OK;                                    // v1.5.4: OBD2 K-line: the CAN controller is never started, not even to listen
-  int lp = lastProto; bool seen = false; if (lp >= 6 ? kOnly : canOnly) lp = 0;              // the bus of last time is not allowed now
+  int lp = lastProto; bool seen = false; if (lp < 6 && canOnlyCar()) lp = 0;                 // a CAN-only car: never the K-line of last time
   if (sweepNo == 0) kSearchAt = millis();
   if (sweepNo++ == 0 && lp >= 3 && lp <= 9 && !abortWait()) ok = lp >= 6 ? (canListen(lp == 8 || lp == 9) && wTryCan(lp)) : wTryK(lp);
   for (int round = 0; round < 3 && !ok && !abortWait(); round++) {
     kWoke = false; bool s250first = lp == 8 || lp == 9;
-    for (int i = 0; i < 2 && !kOnly && !ok && !abortWait(); i++) {                                   // CAN: listen first (nothing is sent to a sleeping bus), the speed that worked last time first
+    for (int i = 0; i < 2 && !ok && !abortWait(); i++) {                                   // CAN: listen first (nothing is sent to a sleeping bus), the speed that worked last time first
       bool s250 = i == 0 ? s250first : !s250first;
       if (!canListen(s250)) continue;
       seen = true;
@@ -747,16 +742,16 @@ static bool elmInit() {                      // brings a bus up: the one that wo
       ok = wTryCan(a) || wTryCan(b);
     }
     if (ok || abortWait()) break;
-    if (canOnly) break;                                                                 // CAN-only car: not found yet (ignition off / CAN module not wired): report it, the caller waits and sweeps CAN again, the K-line stays untouched
+    if (canOnlyCar()) break;                                                            // CAN-only car: not found yet (ignition off / CAN module not wired): report it, the caller waits and sweeps CAN again, the K-line stays untouched
     if (lp >= 6) {                                                                           // v1.4.6: the car linked on CAN last time: while CAN frames fly the K-line stays quiet (after 3 minutes of searching one start per 3 minutes, in case it is another car);
       uint32_t nw = millis();                                                                //         v1.4.7: no CAN frame at all: the K-line is tried in every sweep, as in v1.4.5
       if (seen && ((uint32_t)(nw - kSearchAt) < 180000u || (kTryAt && (uint32_t)(nw - kTryAt) < 180000u))) break;
     } else if (seen && (kSweep++ % 3) != 2) break;                                          // frames fly but the engine ECU is not answering (ignition off?): the K-line (a long search) only every 3rd sweep, so a waking ECU is found fast
     kTryAt = millis() | 1;
     // K-line. When no CAN frame flies at all, a listener on the CAN pins runs meanwhile: the search ends the moment the car's bus wakes up
-    if (!seen && !kOnly) canWatchStart(s250first);
+    if (!seen) canWatchStart(s250first);
     ok = wTryK(5);
-    if (!ok && !kWoke && !abortWait()) { if (!seen && !kOnly) canWatchStart(s250first); ok = wTryK(0); }
+    if (!ok && !kWoke && !abortWait()) { if (!seen) canWatchStart(s250first); ok = wTryK(0); }
     canWatchStop();
     if (!kWoke) break;                                                                      // nothing woke up: report "not found", the caller waits and sweeps again
   }
@@ -1028,7 +1023,7 @@ static void learnVin() {                                            // the VIN w
     memset(&lps.p[f], 0, sizeof(LProf)); lps.p[f].model = -1;
   } else if (f != lpCur) lpUse(f);
   LProf& P = lps.p[f];
-  P.vin = h; P.flags |= 1; P.proto = (uint8_t)protoNum; P.model = -1;
+  P.vin = h; P.flags |= 1; P.proto = (uint8_t)protoNum; P.model = (int8_t)vehModel;
   if (ecuDieselKnown) { P.flags |= 2; if (ecuDiesel) P.flags |= 4; else P.flags &= (uint8_t)~4; }
   lpCur = (int8_t)f; lps.last = (uint8_t)f; lpTouch();
 }
@@ -2325,7 +2320,7 @@ static inline int tby(int by) { return thai ? by + 3 : by; }
 // A new page title must be added here, or it shows in English. The width follows from the size (4 bits a pixel, THL_H rows).
 struct TtlBmp { StrId id; ThBmp b; };
 #define TTL_TH(n) {S_##n, {THL_##n, (uint8_t)(sizeof THL_##n * 2 / THL_H)}}
-static const TtlBmp TTLS[] = {TTL_TH(CRPCAL), TTL_TH(CRPCALT), TTL_TH(LISTEN), TTL_TH(SETUP2), TTL_TH(UPDTITLE)};
+static const TtlBmp TTLS[] = {TTL_TH(BUSTITLE), TTL_TH(VEHICLE), TTL_TH(CRPCAL), TTL_TH(CRPCALT), TTL_TH(LISTEN), TTL_TH(SETUP2), TTL_TH(UPDTITLE)};
 static const ThBmp* thOf(StrId id, int sz) {
   if (sz) { for (const TtlBmp& t : TTLS) if (t.id == id) return &t.b; return nullptr; }
   const ThBmp* t = THS + id; return pgm_read_ptr(&t->d) ? t : nullptr;
@@ -2389,8 +2384,7 @@ static int tabOf(int x) { for (int i = 0; i < 6; i++) if (x >= TABX[i] - 3 && x 
 static void subHeader(StrId title, StrId rightId, bool hasRight) {
   if (offBand(0, 32)) return;
   chipBox(9, 4, 64, 20, false); chevron(22, 14, -1, T.text); lab(S_BACK, LB_BTNM, 46, chipBy(4, 20), T.text, AL_C, 44);
-  bool sm = thai && title == S_CONNECTBTN;                             // (this one has no large Thai bitmap in TTLS[])
-  lab(title, sm ? LB_BTNM : LB_TTL, 160, thai ? sm ? chipBy(4, 20) : 22 : 20, T.text, AL_C, 150);
+  lab(title, LB_TTL, 160, thai ? 22 : 20, T.text, AL_C, 150);
   if (hasRight) chipId(rightId, 247, 4, 64, 20, false);
   if (appLinked() && title != S_APPTTL) {                              // the Jet Honda APP is there (USB / Bluetooth): the mark sits left of the right chip, or of the version text on the setup pages (the APP page has its own)
     bool ver = title == S_CRPCAL || title == S_CRPCALT;
@@ -2424,7 +2418,7 @@ static float afrSt() { return vehDiesel() ? FU_ST[0] : FU_ST[fuelSel]; }      //
 static float afrEq() { return FU_ST[0] / afrSt(); }            // an AFR x this = the petrol AFR of the same lambda (colour scale, limits)
 static bool vehFromEcu() { return ecuDieselKnown; }           // true when petrol / diesel was read from the car itself
 static bool vehHybrid() { int m = effModel(); return (ecuHybrid && !demoMode) || (m >= 0 && (MODELS[m].flags & VF_H)); }
-static bool vehBike() { int m = effModel(); return m >= 0 ? (MODELS[m].flags & VF_M) != 0 : autoBike; }
+static bool vehBike() { int m = effModel(); return m >= 0 ? (MODELS[m].flags & VF_M) != 0 : (vehModel < 0 && autoBike); }   // a car picked by the owner always wins
 static int ringMaxK() { if (vehBike()) { int m = effModel(); return m >= 0 ? constrain((MODELS[m].redline + 9) / 10, 6, 16) : 12; } return vehDiesel() ? 6 : 8; }          // tacho scale in 1000 rpm
 static int shiftMax() { return vehBike() ? 16000 : 9000; }
 static int vehCc() { int m = effModel(); return m >= 0 ? MODELS[m].cc : (vehBike() ? 150 : 1500); }
@@ -2740,6 +2734,11 @@ static void lpSave() {                                    // one blob, written a
   static LStore c; lpDirty = false; memcpy(&c, &lps, sizeof c);
   prefs.begin("gauge", false); prefs.putBytes("lprof", &c, sizeof c); prefs.end();
 }
+static void lpClear() {                                   // the owner tapped "Auto (from VIN)" on the VEHICLE page: every learned car is forgotten and the gauge learns again from scratch
+  memset(lps.p, 0, sizeof lps.p); lps.ver = 1; lps.next = 0; lps.last = 0; lpSave();
+  lastProto = 0; protoDirty = true;
+  if (linkMode == 0 && !demoMode) { linkState = 1; reconnectReq = true; }
+}
 static void loadPrefs() {
   prefs.begin("gauge", true);
   firstRun = !prefs.isKey("inv");
@@ -2752,13 +2751,11 @@ static void loadPrefs() {
 #else
   invScreen = prefs.getBool("inv", false);
 #endif
-  { static const uint8_t OLD[4] = {CN_AUTO, CN_HK, CN_YK, CN_YC};                          // v1.5.4: "conn" = the CONNECT page; a gauge that only has the "lmode" of v1.5.3 goes on with the same link
-    uint8_t lm = prefs.getUChar("lmode", 0), c = prefs.getUChar("conn", lm <= 3 ? OLD[lm] : (uint8_t)CN_AUTO); connSel = c < CN_N ? c : (uint8_t)CN_AUTO; }
-  const bool oldVeh = prefs.isKey("veh"); const int ov = oldVeh ? prefs.getInt("veh", -1) : -1;      // the model picked on the VEHICLE page of v1.5.3 and before (index into MODELS)
-  const bool canMig = !prefs.isKey("conn") && connSel == CN_AUTO && ov >= 0 && ov < NMODEL && (MODELS[ov].flags & VF_C);      // first start after the update, a CAN-only car (D-MAX 1.9 / MU-X 1.9) was picked: it keeps its protection, the K-line is never pulsed
-  if (canMig) connSel = CN_OC;
-  linkMode = CN_LM[connSel];
-  canPinSel = prefs.getUChar("canpin", 0) == 1 && connSel != CN_YK && connSel != CN_OK ? 1 : 0;      // (the K-line board sits on the CN1 pins)
+  uint8_t lm = prefs.getUChar("lmode", 0); const bool oldConn = prefs.isKey("conn");
+  if (oldConn) { static const uint8_t LM[7] = {0, 1, 0, 2, 3, 0, 0}; const uint8_t c = prefs.getUChar("conn", 0); lm = c < 7 ? LM[c] : 0; }      // the CONNECT page of v1.5.4 .. v1.5.9: AUTO, Honda K-line, Honda CAN, YAMAHA K-line, YAMAHA CAN, OBD2 K-line, OBD2 CAN
+  linkMode = lm <= 3 ? lm : 0; canPinSel = prefs.getUChar("canpin", 0) == 1 ? 1 : 0;     // v1.5.1: 2 / 3 = the YAMAHA K-LINE / CAN modes
+  if (linkMode == 2) canPinSel = 0;                          // (the K-line board sits on the CN1 pins)
+  vehModel = prefs.getInt("veh", -1);
   lastProto = prefs.getInt("proto", 0); unitL100 = prefs.getBool("unitl", false); slotsCustom = prefs.getBool("slc", false);
   flipScr = prefs.getBool("flip", false); autoBike = prefs.getBool("abike", false); autoModel = prefs.getInt("amodel", -1);
   nvmap = prefs.getInt("nvmap", 0); if (nvmap < 0 || nvmap > 8 || prefs.getBytes("vmap", vmap, sizeof vmap) != sizeof vmap) nvmap = 0;
@@ -2766,13 +2763,12 @@ static void loadPrefs() {
   peaksClear(pkA); { Peaks tmp; if (prefs.getBytes("pkall", &tmp, sizeof tmp) == sizeof tmp) pkA = tmp; }
   lpLoad();
   prefs.end();
-  if (oldVeh) {                                              // v1.5.4: the model picked on the old VEHICLE page is not used any more; "conn" is written first: a power cut or a failed write in between loses nothing
-    prefs.begin("gauge", false); bool ok = true;
-    if (canMig) { ok = prefs.putUChar("conn", connSel) == 1; prefs.putUChar("lmode", linkMode); }
-    if (ok) prefs.remove("veh");
+  if (oldConn) {                                             // "lmode" is written before "conn" goes: a power cut or a failed write in between loses nothing
+    prefs.begin("gauge", false);
+    if (prefs.getUChar("lmode", 255) == linkMode || prefs.putUChar("lmode", linkMode) == 1) prefs.remove("conn");
     prefs.end();
   }
-  if (connBike()) autoBike = true;
+  if (linkMode == 1) autoBike = true;
   applyTheme(0);                                             // v1.5.0: one theme; a saved "theme" key (black-red) is ignored
   if (shiftRpm < 3000 || shiftRpm > 9000) shiftRpm = 6500;
   if (tankL < 3 || tankL > 200) tankL = 44;                 // motorcycles carry 4-25 L
@@ -2783,6 +2779,7 @@ static void loadPrefs() {
   if (crpTrim < 50 || crpTrim > 150) crpTrim = 100;
   if (crpSrc > 2) crpSrc = 0;
   if (fuelSel >= FU_N) fuelSel = 0;
+  if (vehModel < -1 || vehModel >= NMODEL) vehModel = -1;
   if (autoModel < -1 || autoModel >= NMODEL) autoModel = -1;
   for (int i = 0; i < nvmap; i++) { vmap[i].c[5] = 0; if (vmap[i].m >= NMODEL) vmap[i].m = 0; }
   if (lastProto < 3 || lastProto > 9) lastProto = 0;                 // the J1850 buses (1, 2) of the old ELM327 days are gone
@@ -2796,11 +2793,11 @@ static void savePrefs() {
   prefs.begin("gauge", false);
   svBool("thai", thai); svBool("warn", warnOn); svBool("park", parkOn); svBool("colr", colorful); svBool("afrrec", afrRec); svBool("appble", appBleOn); svUChar("dmain", dashMain);
   svInt("shift", shiftRpm); svInt("bright", bright); svBytes("slots", slots, 6); svBool("slc", slotsCustom);
-  svInt("tank", tankL); svInt("fcal", fuelCal); svInt("spdcal", spdCal); svInt("crpfs2", crpFs); svInt("crpv0", crpV0); svInt("crptrim", crpTrim); svInt("crpsrc", crpSrc); svBool("inv", invScreen); svInt("proto", lastProto);
+  svInt("tank", tankL); svInt("fcal", fuelCal); svInt("spdcal", spdCal); svInt("crpfs2", crpFs); svInt("crpv0", crpV0); svInt("crptrim", crpTrim); svInt("crpsrc", crpSrc); svBool("inv", invScreen); svInt("veh", vehModel); svInt("proto", lastProto);
   svBool("unitl", unitL100);
   svBool("flip", flipScr); svBool("abike", autoBike); svInt("amodel", autoModel);
   svInt("nvmap", nvmap); svBytes("vmap", vmap, sizeof vmap);
-  svUChar("conn", connSel); svUChar("lmode", linkMode); svUChar("canpin", canPinSel);
+  svUChar("lmode", linkMode); svUChar("canpin", canPinSel);
   if (fuelSel || prefs.isKey("fuel")) svUChar("fuel", fuelSel);                 // (petrol from the start: no key at all, the store stays as it was)
   const uint16_t o2 = klO2; if (o2 || prefs.isKey("o2t")) { svUChar("o2t", (uint8_t)(o2 >> 8)); svUChar("o2i", (uint8_t)o2); }      // (no key at all until the O2 byte is picked)
   svBytes("pkall", &pkA, sizeof pkA);
@@ -2814,7 +2811,7 @@ static void applyInvert() { tft.invertDisplay(invScreen); }
 // =====================================================================================
 //  Screens
 // =====================================================================================
-enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BUS, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN, PG_APP };
+enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BUS, PG_VEH, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN, PG_APP };
 static Page scr = PG_SPLASH;
 static bool redraw = true;
 static int gsel = 0, gmode = 0;                           // graph set (0 rpm, 1 temps, 2 afr, 3 batt) and time base (0 = 60 s, 1 = 15 min)
@@ -2870,14 +2867,14 @@ static const char* protoName(int p) {
   static const char* const N[] = {"", "J1850 PWM", "J1850 VPW", "ISO 9141", "KWP SLOW", "KWP FAST", "CAN 11/500", "CAN 29/500", "CAN 11/250", "CAN 29/250"};
   return p >= 0 && p <= 9 ? N[p] : "";
 }
-static void carName(char* d, size_t n) {                    // the vehicle for the app (INFO frame); v1.5.4: the gauge itself does not show it any more
+static void carName(char* d, size_t n) {
   d[0] = 0;
   int em = effModel();
   if (em >= 0) {
     const Model& m = MODELS[em]; const char* br = m.brand == 6 ? "HONDA" : BRANDS[m.brand];     // the bike tile is named HONDA BIKE, the car name just HONDA
     if (!strncmp(m.name, br, strlen(br))) snprintf(d, n, "%s", m.name); else snprintf(d, n, "%s %s", br, m.name);
   } else if (demoMode && linkMode != 1) snprintf(d, n, "MAZDA 2");
-  else if (linkMode == 1 || (connSel == CN_HC && !carBuf[0])) snprintf(d, n, "HONDA BIKE");      // a Honda entry of the CONNECT page, no VIN
+  else if (linkMode == 1) snprintf(d, n, "HONDA BIKE");                 // K-line link, no model picked
   else snprintf(d, n, "%s", carBuf);
 }
 static void logSaveNow();
@@ -2976,8 +2973,12 @@ static void topBar(float rpm) {
     bool lk = appLinked(); uint16_t ic = lk ? T.accL : T.dim;
     float icx = appBarX();
     syncIcon(icx, 12.0f, ic, mfbBusy() ? (float)(uiNow % 1200) * (6.2831853f / 1200.0f) : 0.6f);
-    txt(F_LM, "APP", (int)icx - 11, 16, ic, AL_R);
+    char an[32]; carName(an, sizeof an); int nw = an[0] ? min(150, textW(F_UM, an)) : 100, lw = textW(F_LM, "APP");      // "APP" only where the car name (centred) leaves room
+    if (icx - 10 - lw - 3 >= 160 + nw / 2 + 8) txt(F_LM, "APP", (int)icx - 11, 16, ic, AL_R);
   }
+  char nm[32]; carName(nm, sizeof nm);
+  if (nm[0]) { char t[32]; if (textW(F_UM, nm) > 150) fitText(t, sizeof t, nm, F_UM, 150); else strcpy(t, nm); txt(F_UM, t, 160, 16, T.accL, AL_C); }
+  else if (!demoMode && linkState == 2) lab(S_UNKNOWN, LB_BTNM, 160, thai ? 17 : 16, T.dim, AL_C);
   shiftStrip(rpm);
 }
 // mode chips on the first row of the Data / Trip / Codes pages
@@ -3286,7 +3287,7 @@ static bool logVehicleCheck() {                                  // true = the l
   if ((k | logKey) & LK_DSL) d &= ~LK_FUEL;                       // v1.5.5: the fuel says nothing about a diesel
   bool rows = (effModel() >= 0 || kn) && afrTop() != amTop;      // the same vehicle on another redline
   if (!d && !rows) { logDiffAt = 0; if (kn && !(logKey & LK_DSLK)) { logKey = k; logHdr = true; } return true; }
-  if (logWait && !(linkState == 2 && (linkMode == 1 || (int32_t)(now - logLinkAt) > 20000))) return false;      // (signed: "| 1" may be 1 ms ahead of now; it wiped the log at once on every 2nd ms) a guess: wait for the VIN, or 20 s on a car that gives none
+  if (logWait && !(linkState == 2 && (linkMode == 1 || vehModel >= 0 || (int32_t)(now - logLinkAt) > 20000))) return false;      // (signed: "| 1" may be 1 ms ahead of now; it wiped the log at once on every 2nd ms) a guess: wait for the VIN, or 20 s on a car that gives none
   if ((d & LK_FUEL) && now - fuelAt < 5000) return false;        // v1.5.5: the chip steps through the fuels: only a choice that stands for 5 s starts a new log
   if (d == LK_DSL) { if (!logDiffAt) logDiffAt = now | 1; if ((int32_t)(now - logDiffAt) < 3000) return false; }                 // (signed, as above) a car whose PID 01 and 51 disagree must not wipe its log again and again
   logWait = false; logDiffAt = 0; logClear(); logKey = k; afrAxes(); return true;
@@ -4212,40 +4213,56 @@ static void setupRow(int i) {
     } break;
   }
 }
-static const StrId SU_CID[3] = {S_CONNECTBTN, S_MORE, S_UPDTITLE}; static const int SU_CX[3] = {9, 112, 215}, SU_CW = 96;      // v1.5.4: the chips under the rows: Connect, More, Update
 static void drawSetup() {
   topBar(rpmUi);
   for (int i = 0; i < SU_N; i++) setupRow(i);
-  for (int i = 0; i < 3; i++) chipId(SU_CID[i], SU_CX[i], 177, SU_CW, 20, false);
+  chipId(linkMode == 1 ? S_KLINE : S_BUSNAME, 9, 177, 71, 20, false); chipId(S_VEHICLE, 86, 177, 71, 20, false); chipId(S_MORE, 163, 177, 71, 20, false); chipId(S_UPDTITLE, 240, 177, 71, 20, false);
   tabBar(5);
 }
-static bool busRaw = true;                                              // PG_BUS in the Honda K-line / YAMAHA modes: their own page (raw bytes); false = the list of connections (as opened from SETUP)
+static bool vmapPut(const char* key, int m) {          // true when something changed
+  for (int i = 0; i < nvmap; i++) if (!strcmp(vmap[i].c, key)) { if (vmap[i].m == m) return false; vmap[i].m = (uint8_t)m; return true; }
+  int i = nvmap < 8 ? nvmap++ : (vmapNext++ & 7);
+  memcpy(vmap[i].c, key, 6); vmap[i].m = (uint8_t)m; return true;
+}
 static void vehDefaults(bool bike, bool was) {                          // no model known: tank and shift light when the kind of vehicle changes (still adjustable in SETUP)
   if (bike) { if (tankL == 44) tankL = 6; if (shiftRpm == 6500) shiftRpm = 8500; }                   // first time on a bike: scooter-sized
   else if (was) { if (tankL < 20) tankL = 44; if (shiftRpm > 8000) shiftRpm = 6500; }                // back on a car: a bike's tank / shift values must not stay
 }
-static void vinApply() {                               // a VIN came in: motorcycle? is its model known from an older version?
+static void vinApply() {                               // a VIN came in: motorcycle? which model did the owner pick for this code last time?
   if (strlen(vinBuf) < 11) return;
-  bool bike = vinBrand == 6 || connBike(); int mdl = -1;
-  if (vinBrand == 6) { char key[6]; memcpy(key, vinBuf + 3, 5); key[5] = 0; for (int i = 0; i < nvmap; i++) if (!strcmp(vmap[i].c, key)) mdl = vmap[i].m; }
+  bool bike = vinBrand == 6 || linkMode == 1; int mdl = -1; bool learned = false;
+  if (vinBrand == 6) {
+    char key[6]; memcpy(key, vinBuf + 3, 5); key[5] = 0;
+    if (vehModel >= 0) { if (MODELS[vehModel].brand == 6) learned = vmapPut(key, vehModel); }        // the owner picked this bike's model: remember it for this VIN code
+    else for (int i = 0; i < nvmap; i++) if (!strcmp(vmap[i].c, key)) mdl = vmap[i].m;
+  }
   if (mdl >= NMODEL) mdl = -1;
-  bool ch = false;
   if (bike != autoBike || mdl != autoModel) {
     bool was = autoBike; autoBike = bike; autoModel = mdl;
-    if (mdl >= 0) { tankL = MODELS[mdl].tank; shiftRpm = max(3000, MODELS[mdl].redline * 100 - 300); }
-    else vehDefaults(bike, was);
-    autoSlots(); redraw = true; ch = true;
+    if (vehModel < 0) {
+      if (mdl >= 0) { tankL = MODELS[mdl].tank; shiftRpm = max(3000, MODELS[mdl].redline * 100 - 300); }
+      else vehDefaults(bike, was);
+    }
+    autoSlots(); redraw = true; learned = true;
   }
   logVehicleChanged(false);                            // v1.5.2: the log is cleared only when this is really another vehicle
-  if (ch) savePrefs();
+  if (learned) savePrefs();
+}
+static void applyVehicle(int idx) {                 // idx = -1: automatic (from the VIN)
+  vehModel = idx; autoModel = -1; vinNew = vinBuf[0] != 0;     // the VIN is looked at again (remembers a bike model / goes back to automatic)
+  if (idx >= 0) { tankL = MODELS[idx].tank; shiftRpm = max(3000, MODELS[idx].redline * 100 - 300); }
+  carBuf[0] = 0; slotsCustom = false; autoSlots(); logVehicleChanged(idx < 0);
+  if (canOnlyCar() && linkMode == 0 && protoNum < 6) reconnectReq = true;     // linked over the K-line, or in the middle of a search that may try it, when the CAN-only car was picked: search again, on CAN
+  savePrefs(); nav(PG_SETUP);
 }
 static void stepVal(int& v, int lo, int hi, int dir, int st) { v = constrain(v + dir * st, lo, hi); }
 static void tapSetup(int x, int y, bool first) {
   if (first) {
     if (tabTap(x, y, PG_SETUP)) return;
-    if (hit(x, y, SU_CX[0], 177, SU_CW, 20)) { busRaw = false; nav(PG_BUS); return; }
-    if (hit(x, y, SU_CX[1], 177, SU_CW, 20)) { nav(PG_SETUP2); return; }
-    if (hit(x, y, SU_CX[2], 177, SU_CW, 20)) { nav(PG_UPD); return; }
+    if (hit(x, y, 9, 177, 71, 20)) { nav(PG_BUS); return; }
+    if (hit(x, y, 86, 177, 71, 20)) { nav(PG_VEH); return; }
+    if (hit(x, y, 163, 177, 71, 20)) { nav(PG_SETUP2); return; }
+    if (hit(x, y, 240, 177, 71, 20)) { nav(PG_UPD); return; }
   }
   for (int i = 0; i < SU_N; i++) {
     int ry = SU_Y0 + i * SU_H + 4, rh = SU_H - 9;
@@ -4425,20 +4442,17 @@ static void tapCrpCalib(int x, int y, bool first) {
 }
 
 // ---------- bus page (v1.3.0) ----------
-static void connSet(uint8_t c) {                                     // v1.5.4: an entry of the CONNECT page (was linkModeSet(): OBD-II <-> Honda K-line <-> the YAMAHA modes)
-  if (c >= CN_N) c = CN_AUTO;
+static void linkModeSet(uint8_t m) {                                 // OBD-II over the CAN / K-line modules <-> Honda K-line table protocol (the K-line modules sit on the CN1 pins: the CAN pin choice goes back to its own pads)
+  if (m > 3) m = 0;
   klO2Pick = false;                                                 // v1.5.9: leaving the K-line page by a connection chip ends the O2 pick mode too
-  const uint8_t m = CN_LM[c], old = connSel;
-  if (c == old && m == linkMode) return;
-  auto obd = [](uint8_t k) { return k == CN_AUTO || k == CN_OK || k == CN_OC; };
-  const bool same = obd(c) && obd(old) && linkMode == 0;           // only the buses of the search change: it is still the same vehicle
-  if (dashMain == 1 && (m == 1) != (linkMode == 1)) dashMain = 0;  // 1 means the trip in the K-line mode, CRP volts in the others
-  connSel = c; linkMode = m; if (!connUsesCan()) canPinSel = 0;    // the K-line boards sit on the CN1 pins: the CAN pin choice goes back to its own pads; the CAN entries keep it
+  if (m == linkMode) return;
+  if (m == 1 || m == 2) canPinSel = 0;                             // v1.5.1: YAMAHA K-LINE uses the same K-line board on the CN1 pins; YAMAHA CAN keeps the owner's CAN pin choice
+  if (dashMain == 1 && (m == 1 || linkMode == 1)) dashMain = 0;    // 1 means the trip in the K-line mode, CRP volts in the others
+  linkMode = m;
   carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false; klT11n = 0; klLastN = -2; klScanReset(); klVwReset(); klIdN = 0; klOk = 0; klBad = 0; klRate = 0;
   yKReset(); yCReset();                                            // (the drivers / pins: the task that runs the new mode releases the old ones first: linkDown() in klRun / yamahaRun / yamahaCanRun / the OBD-II reconnect)
-  if (!same) {                                                     // a Honda entry is a bike; anything else is whatever the VIN says
-    autoModel = -1; autoBike = connBike(); ecuDieselKnown = ecuDiesel = ecuHybrid = false; vehDefaults(autoBike, true);
-  }
+  autoModel = -1; autoBike = m == 1; ecuDieselKnown = ecuDiesel = ecuHybrid = false;      // a K-line link is a Honda bike, OBD-II is whatever the VIN says; a model picked by the owner stays, with its tank and shift light
+  if (vehModel < 0) vehDefaults(autoBike, true);
   autoSlots();
   linkState = 1; reconnectReq = true;
   logVehicleChanged(true);                                         // v1.5.2: the log stays until the other link has found its vehicle
@@ -4549,7 +4563,7 @@ static int klO2Hit(int x, int y) {                                   // the byte
 static void tapKline(int x, int y, bool first) {
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
-  if (hit(x, y, 247, 4, 64, 20)) { connSet(CN_AUTO); return; }
+  if (hit(x, y, 247, 4, 64, 20)) { linkModeSet(0); return; }
   if (klO2Chip() && hit(x, y, O2C_X - 4, 181, O2C_W + 8, 27)) {      // v1.5.9: Set O2 -> Cancel; a pick -> cleared
     if (!klO2Pick && klO2) { klO2Set(0); saveSoon(); } else klO2Pick = !klO2Pick;
     redraw = true; return;
@@ -4566,6 +4580,7 @@ static void tapKline(int x, int y, bool first) {
 // ---------- v1.5.1: the YAMAHA pages (Bus page in the modes 2 / 3): ASCII only, the same back button and "OBD-II" chip as the Honda page ----------
 struct YBox { int x, y, w, h; };
 static const YBox YB_VAR = {9, 30, 70, 20}, YB_PIN = {83, 30, 50, 20}, YB_RATE = {9, 30, 56, 20}, YB_CLR = {69, 30, 56, 20}, YB_HONDA = {175, 30, 64, 20}, YB_OTHER = {243, 30, 68, 20};
+static const YBox YB_BUSYC = {205, 164, 98, 18}, YB_BUSYK = {205, 185, 98, 18};      // Bus page (OBD-II): the two YAMAHA chips in the pins tile, beside the CAN / K-LINE pin rows
 static const YBox YB_CTAB = {9, 80, 302, 126};                       // the CAN table: a tap = next page
 static bool yHit(int x, int y, const YBox& b) { return hit(x, y, b.x, b.y, b.w, b.h); }
 static void yChip(const char* s, const YBox& b, bool on) { chipS(s, b.x, b.y, b.w, b.h, on); }
@@ -4624,9 +4639,9 @@ static void drawYamahaK() {
 static void tapYamahaK(int x, int y, bool first) {
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
-  if (hit(x, y, 247, 4, 64, 20)) { connSet(CN_AUTO); return; }
-  if (yHit(x, y, YB_HONDA)) { connSet(CN_HK); return; }
-  if (yHit(x, y, YB_OTHER)) { connSet(CN_YC); return; }
+  if (hit(x, y, 247, 4, 64, 20)) { linkModeSet(0); return; }
+  if (yHit(x, y, YB_HONDA)) { linkModeSet(1); return; }
+  if (yHit(x, y, YB_OTHER)) { linkModeSet(3); return; }
   if (yHit(x, y, YB_VAR)) { yCombo = (uint8_t)((yCombo + 1) % 6); yPin = true; redraw = true; return; }   // a picked variant stays (pinned) until AUTO
   if (yHit(x, y, YB_PIN)) { yPin = !yPin; redraw = true; return; }
 }
@@ -4672,47 +4687,54 @@ static void drawYamahaCan() {
 static void tapYamahaCan(int x, int y, bool first) {
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
-  if (hit(x, y, 247, 4, 64, 20)) { connSet(CN_AUTO); return; }
-  if (yHit(x, y, YB_HONDA)) { connSet(CN_HK); return; }
-  if (yHit(x, y, YB_OTHER)) { connSet(CN_YK); return; }
+  if (hit(x, y, 247, 4, 64, 20)) { linkModeSet(0); return; }
+  if (yHit(x, y, YB_HONDA)) { linkModeSet(1); return; }
+  if (yHit(x, y, YB_OTHER)) { linkModeSet(2); return; }
   if (yHit(x, y, YB_RATE)) { yCRate = (uint8_t)((yCRate + 1) % 4); redraw = true; return; }      // 500k -> 250k -> 1M -> 125k: the task starts the driver again
   if (yHit(x, y, YB_CLR)) { yCClr = true; yCPg = 0; redraw = true; return; }
   if (yHit(x, y, YB_CTAB)) { int n = yCN, p = n ? (n + 7) / 8 : 1; yCPg = (uint8_t)((yCPg + 1) % p); redraw = true; return; }
 }
-// ---------- v1.5.4: the CONNECT page: the 7 connections, what the gauge found, the pins ----------
-static const char* const CN_NAME[CN_N] = {"AUTO", "Honda K-line", "Honda CAN bus", "YAMAHA K-line", "YAMAHA CAN bus", "OBD2 K-line", "OBD2 CAN bus"};
-static const YBox CB_PIN = {205, 183, 98, 22};                       // the CAN module: its own pads (GPIO 17/16) or the CN1 plug
-static YBox cnBox(int i) { return i ? YBox{i & 1 ? 9 : 162, 32 + 28 * ((i + 1) >> 1), 149, 24} : YBox{9, 32, 302, 24}; }      // AUTO over the whole width, then K-line | CAN of each make
-static void drawBus() {
-  if (linkMode && busRaw) { if (linkMode == 1) drawKline(); else if (linkMode == 2) drawYamahaK(); else drawYamahaCan(); return; }
-  subHeader(S_CONNECTBTN, S_COUNT, false);
-  for (int i = 0; i < CN_N; i++) yChip(CN_NAME[i], cnBox(i), i == connSel);
-  char b[64], r[8] = "--", l[12] = "--", e[12] = "--"; bool up = linkState == 2 && !demoMode, can = connUsesCan();
-  tile(9, 144, 302, 32, 8);
-  txt(F_UM, linkMode == 1 ? "HONDA K-LINE" : linkMode == 2 ? "YAMAHA K-LINE" : linkMode == 3 ? "YAMAHA CAN" : up ? protoName(protoNum) : "OBD-II", 18, 157, T.text);
-  if (demoMode || linkMode < 2) lab(demoMode ? S_DEMO : up ? S_CONNECTED : S_CONNECTING, LB_TILE, 303, tby(156), demoMode ? T.warn : up ? T.good : T.warn, AL_R);
-  if (up) {                                                          // the ECU that answers, RPM readings a second, the round trip of a request
-    uint16_t ms = obdRpmMs, rt = wRtt; if (linkMode == 0 && wEcuId) snprintf(e, sizeof e, "%lX", (unsigned long)wEcuId);
-    if (ms) snprintf(r, sizeof r, "%u", (unsigned)(1000 / ms));
-    if (linkMode == 0 && rt) snprintf(l, sizeof l, "%u.%u", (unsigned)(rt / 10), (unsigned)(rt % 10));
-  }
-  snprintf(b, sizeof b, "ECU %s    %s / s    %s ms", e, r, l); txt(F_UM, b, 18, 171, up ? T.text : T.dim);
-  tile(9, 180, 302, 28, 8);
-  snprintf(b, sizeof b, "CAN     TX %d   RX %d", canTxPin(), canRxPin()); txt(F_UM, b, 18, 192, can ? T.text : T.dim);
-  snprintf(b, sizeof b, "K-LINE  TX %d   RX %d", KL_TX, KL_RX); txt(F_UM, b, 18, 204, canPinSel || canOnlyCar() || linkMode == 3 ? T.dim : T.text);
-  if (can) yChip(canPinSel ? "CN1 27/22" : "GPIO 17/16", CB_PIN, canPinSel != 0);
-  tile(9, 212, 302, 24, 8);
-  if (linkMode && !demoMode) { txt(F_UM, "tap the selected one again: its live page", 160, 228, T.accL, AL_C); return; }
+static void drawBus() {                                              // OBD-II over the CAN / K-line modules: what the gauge found and how fast the car answers
+  if (linkMode == 1) { drawKline(); return; }
+  if (linkMode == 2) { drawYamahaK(); return; }                      // v1.5.1
+  if (linkMode == 3) { drawYamahaCan(); return; }
+  subHeader(S_BUSTITLE, S_COUNT, false);
+  char b[40]; bool up = linkState == 2 && !demoMode;
+  halo(9, 32, 196, 26, 9, T.acc, 2);
+  rr(9, 32, 196, 26, 9, T.panel2, T.acc);
+  txt(F_UM, up ? protoName(protoNum) : "OBD-II", 19, 49, T.text);
+  lab(demoMode ? S_DEMO : up ? S_CONNECTED : S_CONNECTING, LB_TILE, 198, tby(48), demoMode ? T.warn : up ? T.good : T.warn, AL_R);
+  chipId(S_KLHONDA, 211, 32, 100, 26, false);                        // switch to the Honda K-line table protocol (motorcycles)
+  tile(9, 64, 302, 64);
+  lab(S_KLECU, LB_TILE, 18, tby(78), T.dim);
+  if (up && wEcuId) { snprintf(b, sizeof b, "%lX", (unsigned long)wEcuId); txt(F_UM, b, 303, 79, T.text, AL_R); } else txt(F_UM, "--", 303, 79, T.dim, AL_R);
+  lab(S_BUSRATE, LB_TILE, 18, tby(98), T.dim);
+  uint16_t ms = obdRpmMs;
+  if (up && ms) { snprintf(b, sizeof b, "%u / s", (unsigned)(1000 / ms)); txt(F_UM, b, 303, 99, T.text, AL_R); } else txt(F_UM, "--", 303, 99, T.dim, AL_R);
+  lab(S_BUSLAT, LB_TILE, 18, tby(118), T.dim);
+  uint16_t rt = wRtt;
+  if (up && rt) { snprintf(b, sizeof b, "%u.%u ms", (unsigned)(rt / 10), (unsigned)(rt % 10)); txt(F_UM, b, 303, 119, T.text, AL_R); } else txt(F_UM, "--", 303, 119, T.dim, AL_R);
+  tile(9, 132, 302, 74);
+  lab(S_BUSPINS, LB_TILE, 18, tby(149), T.dim);
+  chipS(canPinSel ? "CN1 27/22" : "GPIO 17/16", 205, 138, 98, 22, canPinSel != 0);              // where the CAN module is plugged: its own pads (default) or the CN1 plug
+  snprintf(b, sizeof b, "CAN     TX %d   RX %d", canTxPin(), canRxPin()); txt(F_UM, b, 18, 178, T.text);
+  snprintf(b, sizeof b, "K-LINE  TX %d   RX %d", KL_TX, KL_RX); txt(F_UM, b, 18, 196, canPinSel ? T.dim : T.text);
+  yChip("YAMAHA CAN", YB_BUSYC, false); yChip("YAMAHA K", YB_BUSYK, false);   // v1.5.1: the experimental YAMAHA modes, beside the CAN / K-LINE pin rows
   StrId st = S_KLOKMSG; uint16_t col = T.good;
   if (demoMode) { st = S_DEMO; col = T.warn; } else if (!up) { st = uiNow > 12000 ? S_BUSNONE : S_KLWAIT; col = uiNow > 12000 ? T.warn : T.dim; }
-  lab(st, LB_ROW, 160, thai ? 228 : 227, col, AL_C, 290);
+  tile(9, 210, 302, 26, 8);
+  lab(st, LB_ROW, 160, thai ? 227 : 226, col, AL_C, 290);
 }
 static void tapBus(int x, int y, bool first) {
-  if (linkMode && busRaw) { if (linkMode == 1) tapKline(x, y, first); else if (linkMode == 2) tapYamahaK(x, y, first); else tapYamahaCan(x, y, first); return; }
+  if (linkMode == 1) { tapKline(x, y, first); return; }
+  if (linkMode == 2) { tapYamahaK(x, y, first); return; }           // v1.5.1
+  if (linkMode == 3) { tapYamahaCan(x, y, first); return; }
   if (!first) return;
   if (hitBack(x, y)) { nav(PG_SETUP); return; }
-  for (int i = 0; i < CN_N; i++) if (yHit(x, y, cnBox(i))) { connSet((uint8_t)i); busRaw = true; redraw = true; return; }       // (Honda K-line / YAMAHA: on to their own page)
-  if (connUsesCan() && yHit(x, y, CB_PIN)) {                          // the other pins: the bus is brought up again on them
+  if (hit(x, y, 211, 32, 100, 26)) { linkModeSet(1); return; }
+  if (yHit(x, y, YB_BUSYK)) { linkModeSet(2); return; }
+  if (yHit(x, y, YB_BUSYC)) { linkModeSet(3); return; }
+  if (hit(x, y, 205, 138, 98, 22)) {                                  // the other pins: the bus is brought up again on them
     canPinSel = canPinSel ? 0 : 1;
     carBuf[0] = 0; vinBuf[0] = 0; memset(psup, 0, sizeof psup); engineRan = false;
     linkState = 1; reconnectReq = true; savePrefs(); updateWants();
@@ -4750,6 +4772,73 @@ static void tapApp(int x, int y, bool first) {
   if (!first) return;
   if (hitBack(x, y)) { nav(appFrom == PG_APP ? PG_DASH : appFrom); return; }
   if (hit(x, y, 247, 4, 64, 20)) { appBleOn = !appBleOn; saveSoon(); }       // Bluetooth on / off: the server stops advertising at once, a connected phone is let go
+}
+
+// ---------- vehicle ----------
+static int vehStep = 0, vehBrandSel = 0, vehPg = 0;
+static const int VBX[2] = {9, 161};
+static const int VPER = 12;                                          // models per page
+static int brandCount(int b) { int n = 0; for (int i = 0; i < NMODEL; i++) if (MODELS[i].brand == b) n++; return n; }
+static int brandPages(int b) { return max(1, (brandCount(b) + VPER - 1) / VPER); }
+static void drawVeh() {
+  subHeader(S_VEHICLE, S_COUNT, false);
+  if (vehStep == 0) {
+    for (int i = 0; i < NBRAND; i++) {
+      int x = VBX[i & 1], y = 34 + (i >> 1) * 40; bool cur = vehModel >= 0 && MODELS[vehModel].brand == i;
+      if (cur) halo(x, y, 150, 36, 10, T.acc, 3);
+      if (cur) rr(x, y, 150, 36, 10, T.panel2, T.acc); else rrG(x, y, 150, 36, 10, TA.panel2, TA.panel, T.line);
+      if (i == 6) { txt(F_UL, BRANDS[i], x + 75, y + 17, cur ? T.text : T.accL, AL_C); lab(S_BIKENOTE, LB_TILE, x + 75, y + (thai ? 32 : 30), T.dim, AL_C); }   // motorcycles: OBD-II bikes only
+      else txt(F_UL, BRANDS[i], x + 75, y + 24, cur ? T.text : T.accL, AL_C);
+    }
+    chipId(S_AUTOVIN, VBX[1], 34 + 3 * 40, 150, 36, vehModel < 0);          // the 8th tile
+    lab(S_PICKBRAND, LB_TILE, 160, tby(214), T.dim, AL_C);
+  } else {
+    int pages = brandPages(vehBrandSel); vehPg = constrain(vehPg, 0, pages - 1);
+    int r = 0, skip = vehPg * VPER;
+    for (int i = 0; i < NMODEL && r < VPER; i++) {
+      if (MODELS[i].brand != vehBrandSel) continue;
+      if (skip > 0) { skip--; continue; }
+      int x = VBX[r & 1], y = 31 + (r >> 1) * 29; bool cur = i == vehModel;
+      chipBox(x, y, 150, 26, cur);
+      char t[32]; fitText(t, sizeof t, MODELS[i].name, F_UM, 136); txt(F_UM, t, x + 75, y + 18, cur ? T.onacc : T.text, AL_C);
+      r++;
+    }
+    if (pages == 1) { chipArrow(9, 210, 50, 22, -1, false); chipId(S_AUTOVIN, 65, 210, 246, 22, vehModel < 0); }
+    else {
+      char pg[12]; snprintf(pg, sizeof pg, "%d/%d", vehPg + 1, pages);
+      chipArrow(9, 210, 44, 22, -1, false); chipS("<", 57, 210, 34, 22, false); chipS(">", 95, 210, 34, 22, false);
+      txt(F_UM, pg, 159, 226, T.dim, AL_C); chipId(S_AUTOVIN, 189, 210, 122, 22, vehModel < 0);
+    }
+  }
+}
+static int vehModelAt(int slot) {            // slot-th model on the shown page of the chosen brand
+  int r = 0, want = vehPg * VPER + slot;
+  for (int i = 0; i < NMODEL; i++) { if (MODELS[i].brand != vehBrandSel) continue; if (r == want) return i; r++; }
+  return -1;
+}
+static void tapVeh(int x, int y, bool first) {
+  if (!first) return;
+  if (hitBack(x, y)) { nav(PG_SETUP); return; }
+  if (vehStep == 0) {
+    for (int i = 0; i < NBRAND; i++) if (hit(x, y, VBX[i & 1], 34 + (i >> 1) * 40, 150, 36)) {
+      vehBrandSel = i; vehStep = 1; vehPg = 0;
+      if (vehModel >= 0 && MODELS[vehModel].brand == i) { int r = 0; for (int k = 0; k < vehModel; k++) if (MODELS[k].brand == i) r++; vehPg = r / VPER; }   // open on the page of the current model
+      return;
+    }
+    if (hit(x, y, VBX[1], 34 + 3 * 40, 150, 36)) { lpClear(); applyVehicle(-1); }
+  } else {
+    int pages = brandPages(vehBrandSel);
+    if (pages == 1) {
+      if (hit(x, y, 9, 210, 50, 22)) { vehStep = 0; return; }
+      if (hit(x, y, 65, 210, 246, 22)) { lpClear(); applyVehicle(-1); return; }
+    } else {
+      if (hit(x, y, 9, 210, 44, 22)) { vehStep = 0; return; }
+      if (hit(x, y, 57, 210, 34, 22)) { vehPg = (vehPg + pages - 1) % pages; return; }
+      if (hit(x, y, 95, 210, 34, 22)) { vehPg = (vehPg + 1) % pages; return; }
+      if (hit(x, y, 189, 210, 122, 22)) { lpClear(); applyVehicle(-1); return; }
+    }
+    for (int r = 0; r < VPER; r++) if (hit(x, y, VBX[r & 1], 31 + (r >> 1) * 29, 150, 26)) { int m = vehModelAt(r); if (m >= 0) applyVehicle(m); return; }
+  }
 }
 
 // ---------- splash (logo) ----------
@@ -5385,6 +5474,7 @@ static void nav(Page p) {
     case PG_STATUS: statusEnter(); break;
     case PG_FREEZE: freezeRead(); break;
     case PG_ECU: ecuRead(); break;
+    case PG_VEH: vehStep = 0; break;
     case PG_PARK: parkAt = millis(); break;
     case PG_UPD: updErr = UE_NONE; break;
     case PG_CRP: crpMn = 1e9f; crpMx = -1e9f; break;
@@ -5415,6 +5505,7 @@ static void drawScene() {
     case PG_SETUP: drawSetup(); break;
     case PG_SETUP2: drawSetup2(); break;
     case PG_BUS: drawBus(); break;
+    case PG_VEH: drawVeh(); break;
     case PG_PARK: drawPark(); break;
     case PG_UPD: drawUpd(); break;
     case PG_CRP: drawCrpCal(); break;
@@ -5517,6 +5608,7 @@ static void handleTouch(int x, int y, bool first) {
     case PG_SETUP: tapSetup(x, y, first); return;
     case PG_SETUP2: tapSetup2(x, y, first); return;
     case PG_BUS: tapBus(x, y, first); return;
+    case PG_VEH: tapVeh(x, y, first); return;
     case PG_PARK: if (first) nav(PG_DASH); return;
     case PG_UPD: tapUpd(x, y, first); return;
     case PG_CRP: tapCrpCal(x, y, first); return;
