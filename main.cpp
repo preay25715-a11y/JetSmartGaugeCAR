@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.8: Honda K-line, table 0x17 (EXPERIMENTAL): battery, injector pulse and ignition advance are decoded too (guessed scales); K-line Data page: every live reading first, then trip / peaks; Dash: the ring centre steps speed -> trip km (K-line) / CRP volts -> AFR only (the "any reading" centre of v1.5.7 is gone), the 6 tiles stay free.
 // v1.5.7: Dash: a tap on the ring steps the centre through every reading the vehicle reports (speed, CRP volts / trip km, AFR, then the list of the tiles), with its name and unit under it; wide numbers take a smaller font. A Honda ECU gives no lambda, so no AFR there. The app is told speed for the new readings.
 // v1.5.6: Honda K-line (EXPERIMENTAL): table 0x11 empty but the scan found table 0x17 with 19+ bytes: RPM, coolant and throttle are read live from table 0x17 (the rest stays "--"); the K-line page says "table 11 is empty" instead of "check K wire" when the ECU does answer.
 // v1.5.5: AFR FUEL (More page): AFR = lambda x the ratio of the chosen fuel (petrol 14.7, E10, E20, E85, LPG, CNG); another fuel starts a new AFR log. Less delay: a real step of the speed / lambda shows after two readings, the throttle and the lambda on
@@ -63,7 +64,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.7"
+#define FW_VERSION "v1.5.8"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -86,7 +87,7 @@ static const float FU_ST[FU_N] = {14.7f, 14.1f, 13.5f, 9.8f, 15.5f, 17.2f};
 static const char* const FU_NM[FU_N] = {"Petrol 14.7", "E10 14.1", "E20 13.5", "E85 9.8", "LPG 15.5", "CNG 17.2"};
 static uint8_t fuelSel = 0; static uint32_t fuelAt = 0;      // fuelAt: when it was last changed (the log waits until the choice stands)
 static bool invScreen = false;                   // panel colour polarity (runtime INVON / INVOFF)
-static uint8_t dashMain = 0;                      // dash centre: 0 speed, 1 CRP volts (K-line mode: trip km), 2 AFR, 3 + i = MET[i] ("dmain" in NVS; read it through dashSel())
+static uint8_t dashMain = 0;                      // dash centre: 0 speed, 1 CRP volts (K-line mode: trip km), 2 AFR ("dmain" in NVS; read it through dashSel())
 static uint8_t slots[6] = {0, 1, 2, 3, 4, 5};
 static bool firstRun = true;                     // nothing saved yet (every re-flash starts here)
 static bool engineRan = false, screenOff = false;   // park screen: the engine has run since connecting / the backlight is off
@@ -1222,14 +1223,19 @@ static void klStore(const KlLive& o) {                               // the gaug
   noteRpm();
 }
 // EXPERIMENTAL: an ECU that leaves table 0x11 empty but fills table 0x17 with 19+ bytes (seen on ONE bike, id 01 04 7B 0D 01 00 00 00). Bytes 0..5 look like those of table 0x11
-// (coolant 47 -> 58 C while its sensor volts fell 2.07 -> 1.66 V, TPS 0.41 V = 0 %); bytes 10.. are NOT understood and never decoded: speed, battery, MAP, intake stay "not available".
+// (coolant 47 -> 58 C while its sensor volts fell 2.07 -> 1.66 V, TPS 0.41 V = 0 %). Bytes 10.. are a GUESS from two videos of that bike, scales as in table 0x11, never checked with a meter:
+// 10 = battery x10 (0x70 at idle, up to 0x85 revved), 11-12 = injector pulse, ms x250 (follows the throttle, 0000 with the throttle shut at high rpm = fuel cut), 13 = ignition advance, deg = v/2 - 64
+// (rises with rpm, falls with load, 0x93 at idle; the scale is the weakest guess: up to 60 deg at 5500 rpm). 6..9 = FF: no intake temperature, no MAP; no speed either: these stay "not available".
 static const int KL17_MIN = 19;                                      // a shorter table 0x17 (the first test bike: 10 bytes) is another layout: raw viewer only
-struct Kl17 { int rpm, ect; float tps; bool rpmOk, ectOk, tpsOk; };  // the only three fields; ..Ok = the ECU gives it (FF = not available)
+struct Kl17 { int rpm, ect; float tps, batt, inj, ign; bool rpmOk, ectOk, tpsOk, battOk, injOk, ignOk; };  // ..Ok = the ECU gives it (FF = not available)
 static bool klDecodeT17(const uint8_t* v, int n, Kl17& o) {
   if (n < KL17_MIN) return false;
   o.rpm = (v[0] << 8) | v[1]; o.rpmOk = plausible(0x0C, (float)o.rpm);
   o.tps = fminf(v[3] / 1.6f, 100.0f); o.tpsOk = v[3] != 0xFF;
   o.ect = (int)v[5] - 40; o.ectOk = v[5] != 0xFF;
+  o.batt = v[10] / 10.0f; o.battOk = v[10] >= 60 && v[10] <= 200;    // 6.0 .. 20.0 V
+  const int ij = (v[11] << 8) | v[12]; o.inj = ij / 250.0f; o.injOk = ij != 0xFFFF;      // 0 is a reading: fuel cut
+  o.ign = v[13] / 2.0f - 64.0f; o.ignOk = v[13] != 0xFF;
   return true;
 }
 static void klStoreT17(const Kl17& o) {
@@ -1237,6 +1243,9 @@ static void klStoreT17(const Kl17& o) {
   if (o.rpmOk) { putVal(0x0C, (float)o.rpm, t); noteRpm(); }
   if (o.ectOk) putVal(0x05, (float)o.ect, t);
   if (o.tpsOk) putVal(0x11, o.tps, t);
+  if (o.battOk) putVal(0x42, o.batt, t);
+  if (o.ignOk) putVal(0x0E, o.ign, t);
+  if (o.injOk) { pv[0xF1] = o.inj; page[0xF1] = t; }                 // (as klStore)
 }
 // ---------- Jet Honda APP link: MFB-LINK over USB serial ----------
 // Frames: 55 AA | type | lenL lenH | payload | xor(type, lenL, lenH, payload). The answer is type|0x80 with payload[0] = 0 ok, 1 no answer from the ECU, 2 refused.
@@ -1541,8 +1550,8 @@ static void klRun() {                                                // obdTask:
     if (!linked) {
       bool ok = vUp || klConnect(); vUp = false;                     // vUp: the viewer just got the live table
       if (!ok) {
-        if (klE0 && klScanDone && klScanLen[0x17] >= KL17_MIN && !klAbort()) {     // EXPERIMENTAL: awake, 0x11 empty, a long table 0x17: rpm / coolant / throttle from there
-          static const uint8_t KP17[] = {0x0C, 0x05, 0x11}; for (uint8_t p : KP17) page[p] = 0;      // (nothing older than this link)
+        if (klE0 && klScanDone && klScanLen[0x17] >= KL17_MIN && !klAbort()) {     // EXPERIMENTAL: awake, 0x11 empty, a long table 0x17: live from there
+          static const uint8_t KP17[] = {0x0C, 0x05, 0x11, 0x42, 0x0E, 0xF1}; for (uint8_t p : KP17) page[p] = 0;      // (nothing older than this link)
           klLinkInit(KP17, sizeof KP17);
           t17 = true; tMiss = 0; tN = 0; vi = 0; rn = 0; tRate = t11At = millis(); klVwRate = 0;
           if (!klVw17) { klVw17 = true; for (uint8_t i = 0; i < klVwCnt; i++) if (klVwT[i] == 0x17) { klVwSel = i; klVwPg = 0; } }     // the page opens on that table (once: later the owner's choice stays)
@@ -2511,25 +2520,8 @@ static int nextMetric(int cur, int slot) {
   }
   return cur;
 }
-// The centre of the Dash: speed, CRP volts / trip km, AFR, then every other reading of the list (3 + its index in MET; 0..2 mean what they always did, in NVS and in the app's INFO frame).
-// RPM, speed, AFR and the two CRP entries are not offered twice (the ring, 0, 2 and 1 show them); in the K-line mode 1 is the trip, so there CRP volts is 3 + MI_CRP.
-static bool dashValid(int m) { int i = m - 3; return m >= 0 && i < NMET && i != MI_RPM && i != MI_SPEED && i != MI_AFR && i != MI_RAIL; }
-static int dashSel() {                                          // what the centre really shows: speed for anything that cannot be shown
-  int m = dashMain; if (!dashValid(m)) return 0;
-  if (m == 3 + MI_CRP && linkMode != 1) return 1;
-  if (linkMode == 1 && !demoMode && m >= 2 && (linkState == 2 || m == 2) && !metSupported(m == 2 ? (int)MI_AFR : m - 3)) return 0;      // the Honda ECU does not give this one (it has no lambda: no AFR)
-  return m;
-}
-static int dashNext() {                                         // a tap on the ring: like the tiles only what the car gives (all of them in DEMO / before the link is up)
-  const bool filter = !demoMode && linkState == 2; int m = dashSel();
-  while (++m < 3 + NMET) {
-    if (!dashValid(m) || (m == 3 + MI_CRP && linkMode != 1)) continue;
-    if (m == 1 && linkMode == 1) return m;                      // the trip is worked out on the gauge
-    const int i = m == 1 ? (int)MI_CRP : m == 2 ? (int)MI_AFR : m - 3;
-    if (!(filter || (m == 2 && linkMode == 1 && !demoMode)) || metSupported(i)) return m;
-  }
-  return 0;
-}
+// The centre of the Dash: a tap on the ring steps speed -> CRP volts (K-line mode: trip km) -> AFR. All three are always offered: one the vehicle does not give shows "--".
+static int dashSel() { return dashMain <= 2 ? dashMain : 0; }
 static int firstSupported(const int* cand, int n, int fallback) {
   for (int i = 0; i < n; i++) if ((demoMode || metSupported(cand[i])) && !inSlots(cand[i], -1)) return cand[i];
   return fallback;
@@ -2555,10 +2547,10 @@ static const uint8_t DSET_P[16] = {MI_LAMBDA, MI_LAMBDA, MI_STFT, MI_LTFT, 255, 
 static const uint8_t DSET_D[16] = {MI_LOAD, MI_THR, MI_PEDAL, MI_TORQ, MI_MAP, MI_BOOST, MI_MAF, MI_BARO, MI_RAIL, MI_EGT, MI_INTAKE, MI_COOL, MI_OIL, MI_FRATE, MI_FUEL, MI_RUNT};
 struct DTile { StrId lab; const char* unit; uint8_t dec; int16_t src; float mul; float bmin, bmax; int8_t mi; };
 static const DTile DT_O2B = {S_O2REAR, "V", 2, 0x15, 1, 0, 1, -1}, DT_CMD = {S_CMDLAM, "", 2, 0x44, 1, 0.6f, 1.4f, -1};
-// K-line mode: the Honda set. 0..8 are readings from the ECU, 200.. are worked out on the gauge (trip, fuel, peaks). The first 16 are page 1, then the readings the gauge works out from them
+// K-line mode: the Honda set, 16 on a page. Live readings first (200 = the injector pulse; boost and fuel rate are worked out from MAP / rpm), then the trip and the peaks (201..)
 static const int NHX = 23;
-static const uint8_t DSET_H[NHX] = {MI_RPM, MI_SPEED, MI_THR, MI_MAP, MI_COOL, MI_INTAKE, MI_BATT, MI_TIMING, 200, 201, 202, 203, 204, 205, 206, 207,
-                                    MI_BOOST, MI_FRATE, 208, 209, 210, 211, 212};
+static const uint8_t DSET_H[NHX] = {MI_RPM, MI_THR, MI_COOL, MI_BATT, 200, MI_TIMING, MI_SPEED, MI_INTAKE, MI_MAP, MI_BOOST, MI_FRATE,
+                                    201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212};
 static const DTile DT_HX[13] = {{S_INJ, "ms", 2, 0xF1, 1, 0, 0, -1}, {S_DIST, "km", 1, D_TRIP, 1, 0, 0, -1}, {S_ASPD, "km/h", 0, D_AVGS, 1, 0, 0, -1}, {S_DTIME, "min", 0, D_DRIVE, 1, 0, 0, -1},
                               {S_MAXRPM, "", 0, D_PKRPM, 1, 0, 0, -1}, {S_TOPSPEED, "km/h", 0, D_PKSPD, 1, 0, 0, -1}, {S_MAXCOOL, DEGC, 0, D_PKCOOL, 1, 0, 0, -1}, {S_MINBATT, "V", 1, D_MINB, 1, 0, 0, -1},
                               {S_FUELUSED, "L", 2, D_TFUEL, 1, 0, 0, -1}, {S_ECOAVG, "km/L", 1, D_ECOAVG, 1, 0, 0, -1}, {S_ECONOW, "km/L", 1, D_ECONOW, 1, 0, 0, -1},
@@ -2595,7 +2587,7 @@ static void dtileOf(int i, DTile& t) {                           // tile i of th
 }
 
 // The data page (main) is a list of tiles, 16 on a page. Linked to a car (or DEMO): the usual set first (only what the car gives), then every other reading it gives
-// (the metric list, then the other OBD-II readings); K-line: the Honda set, then what the gauge works out from it. Not linked yet: the usual 16.
+// (the metric list, then the other OBD-II readings); K-line: the Honda set, live readings first. Not linked yet: the usual 16.
 static const int GRID_PG = 16, GRID_MAX = 80; static_assert(GRID_MAX >= NMET + NXT + 2, "every reading once + the 2 special tiles");
 static DTile gridT[GRID_MAX]; static int gridN = 0, gridPg = 0, gridPages = 1;
 static bool gridHas(int src) { for (int k = 0; k < gridN; k++) if (gridT[k].src == src) return true; return false; }
@@ -2719,7 +2711,7 @@ static void loadPrefs() {
   firstRun = !prefs.isKey("inv");
   thai = prefs.getBool("thai", false); warnOn = prefs.getBool("warn", true); parkOn = prefs.getBool("park", true); colorful = prefs.getBool("colr", true); afrRec = prefs.getBool("afrrec", true); appBleOn = prefs.getBool("appble", true);
   shiftRpm = prefs.getInt("shift", 6500); bright = prefs.getInt("bright", 80);
-  dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (!dashValid(dashMain)) dashMain = 0; tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); spdCal = prefs.getInt("spdcal", 1000); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0); fuelSel = prefs.getUChar("fuel", 0);
+  dashMain = prefs.getUChar("dmain", prefs.getBool("crpm", false) ? 1 : 0); if (dashMain > 2) dashMain = 0;      /* (v1.5.7 could store any reading, 3 + its number: speed) */ tankL = prefs.getInt("tank", 44); fuelCal = prefs.getInt("fcal", 100); spdCal = prefs.getInt("spdcal", 1000); crpFs = prefs.getInt("crpfs2", 180); crpV0 = prefs.getInt("crpv0", 50); crpTrim = prefs.getInt("crptrim", 100); crpSrc = (uint8_t)prefs.getInt("crpsrc", 0); fuelSel = prefs.getUChar("fuel", 0);
 #ifdef TFT_INVERSION_ON
   invScreen = prefs.getBool("inv", true);                    // ST7789 boards normally need the inversion on
 #else
@@ -2817,7 +2809,7 @@ static void updateWants() {
   markWant(0x0C, 2); markWant(0x0D, 2);
   markWant(0x5E, 2); markWant(0x10, 2); markWant(lp, 2); markWant(0x44, lp ? 1 : 2);      // fuel rate / air flow / lambda feed the trip and consumption figures all the time
   if (!lp) { markWant(0x14, 2); if (!psup[0x14]) markWant(0x15, 2); }      // no measured lambda from the car: the AFR is estimated from the O2 voltage, which then is read all the time
-  if (scr == PG_DASH) { for (int i = 0; i < 6; i++) markSrc(MET[slots[i]].src, 2); markWant(0x11, 2); const int m = dashSel(); if (m == 1) markSrc(M_CRP, 2); else if (m == 2) markSrc(M_AFR, 2); else if (m > 2) markSrc(MET[m - 3].src, 2); }      // (the throttle bar under the dial; the reading in the centre)
+  if (scr == PG_DASH) { for (int i = 0; i < 6; i++) markSrc(MET[slots[i]].src, 2); markWant(0x11, 2); const int m = dashSel(); if (m == 1) markSrc(M_CRP, 2); else if (m == 2) markSrc(M_AFR, 2); }      // (the throttle bar under the dial; the reading in the centre)
   else if (scr == PG_DATA) {
     gridBuild();
     if (gridPages > 1) { int nx = ((gridPg + 1) % gridPages) * GRID_PG; for (int i = nx; i < gridN && i < nx + GRID_PG; i++) markSrc(gridT[i].src, 1); }      // the next page in the background (it has its values when the page chip is tapped; more would slow the tiles on screen) ...
@@ -2976,7 +2968,7 @@ static void dtile(int i) {
   valueFit(b, m.unit, x + 8, y + 30, col, AL_L, 67);
 }
 static const int RCX = 160, RCY = 97, RR = 53;
-static const int DC_W = 76, DC_LW = 62;                                              // room in the disc for the centre number / for the name under it (in the open part of the ring)
+static const int DC_W = 76;                                                          // room in the disc for the centre number
 static const int RSEG = 48;                                                         // the tacho is 48 segments with thin gaps, as on the Jet Smart Gauge app (v1.6.12)
 // v1.5.5: what never changes of the ring (coverage and segment of each of its pixels) is worked out once, from the same formula as before; the left half is kept (about 1000 pixels), the right half is its mirror image
 static uint16_t rgPx[1040], rgAt[114]; static int8_t rgX0[113]; static bool rgOk = false;       // coverage | segment << 8 | (segment of the mirror pixel - (46 - segment)) << 14; the first entry / first dx of each row -56 .. 56
@@ -3027,24 +3019,16 @@ static void ringDraw(float rpm) {                                               
     }
   }
 }
-// dash centre, m = dashSel(): 0 speed, 1 CRP volts (K-line mode: trip km), 2 AFR, 3 + i = MET[i] (a tap on the ring steps to the next)
+// dash centre, m = dashSel(): 0 speed, 1 CRP volts (K-line mode: trip km), 2 AFR (a tap on the ring steps to the next)
 static void dashOf(int m, char* t, size_t n, const char*& unit, float& frac, StrId& lid, uint8_t& kd) {
   if (m == 1 && linkMode == 1) { fmtv(t, n, tDist, 1); unit = "km"; frac = fmodf(tDist, 10.0f) / 10.0f; lid = S_DIST; }      // K-line mode: trip distance
   else if (m == 1) { bool o; float v = metricVal(M_CRP, o); if (o) { int cv = (int)lroundf(clampf(v, 0, 9.99f) * 100); snprintf(t, n, "%d.%02d", cv / 100, cv % 100); } else strcpy(t, "--"); unit = "V"; frac = o ? v / 5 : 0; lid = S_CRPV; }
   else if (m == 2) { bool o; float a = metricVal(M_AFR, o, &kd); if (o) fmtv(t, n, clampf(shownVal(M_AFR, a), 0, 99.9f), 1); else strcpy(t, "--"); unit = ""; frac = o ? (a - 10) / 10 : 0; lid = S_AFR; }
-  else if (m > 2) { const Met& M = MET[m - 3]; bool o; float v = metricVal(M.src, o, &kd) * M.mul; if (o) fmtv(t, n, v = shownVal(M.src, v), M.dec); else strcpy(t, "--"); unit = M.unit; frac = o ? (v - M.bmin) / (M.bmax - M.bmin) : 0; lid = M.lab; }
   else { float sp = gv0(0x0D); if (linkMode == 1 && klSt == 4 && !demoMode) strcpy(t, "--"); else snprintf(t, n, "%d", (int)shownVal(0x0D, sp)); unit = "km/h"; frac = sp / 200; lid = S_SPEED; }
 }
 static void dashNum(const char* v) {                            // the number of the centre (not the speed) in the largest font that fits the disc
   static const FontId order[4] = {F_NXM, F_NL, F_NM, F_NS}; int k = 0; while (k < 3 && textW(order[k], v) > DC_W) k++;
   txt(order[k], v, RCX, 111, T.accL, AL_C);
-}
-static void dashMetric(const char* v, const char* unit, StrId id, const char* mk) {      // a reading of the list in the centre: the number and under it the name, with the unit (and ~O2 / CMD) if there is room
-  dashNum(v);
-  if (!mk) mk = unit;
-  int mw = mk[0] ? textW(F_LS, mk) + 3 : 0, w = labW(id, LB_TILE); if (mk == unit && w + mw > DC_LW) mw = 0;
-  w = labW(id, LB_TILE, DC_LW - mw); const int x = RCX - (w + mw) / 2;
-  lab(id, LB_TILE, x, thaiOn(id, 0) ? 131 : tby(131), T.dim, AL_L, DC_LW - mw); if (mw) txt(F_LS, mk, x + w + 3, 131, T.dim);
 }
 static void drawDash() {
   float rpm = rpmUi; const int dm = dashSel();
@@ -3057,7 +3041,6 @@ static void drawDash() {
   char ct[12]; const char* cu; float cf; StrId cl; uint8_t kd = AK_NO;
   dashOf(dm, ct, sizeof ct, cu, cf, cl, kd);                                      // centre value
   if (dm == 0) { txt(F_NXL, ct, RCX, 115, T.text, AL_C); txt(F_LS, "km/h", RCX, 131, T.dim, AL_C); }
-  else if (dm > 2) dashMetric(ct, cu, cl, afrMark(kd));
   else { dashNum(ct); txt(F_LS, dm == 1 ? (linkMode == 1 ? "trip km" : "CRP volts") : (kd == AK_O2 ? "AFR ~O2" : kd == AK_CMD ? "AFR CMD" : "AFR"), RCX, 131, T.dim, AL_C); }
   }
   if (!offBand(168, 200)) {
@@ -3076,7 +3059,7 @@ static void tapDash(int x, int y, bool first) {
   if (!first) return;
   if (tabTap(x, y, PG_DASH)) return;
   for (int i = 0; i < 6; i++) if (hit(x, y, DT_X[i], DT_Y[i], 83, 38)) { slots[i] = (uint8_t)nextMetric(slots[i], i); slotsCustom = true; updateWants(); saveSoon(); return; }
-  if (hit(x, y, 94, 34, 132, 132)) { dashMain = (uint8_t)dashNext(); updateWants(); saveSoon(); }
+  if (hit(x, y, 94, 34, 132, 132)) { dashMain = (uint8_t)((dashSel() + 1) % 3); updateWants(); saveSoon(); }
 }
 
 // ---------- data grid ----------
@@ -3488,7 +3471,7 @@ static void mfbSync(uint8_t type, const uint8_t* p, uint16_t n) {
     o[3] = (uint8_t)protoNum; o[4] = (uint8_t)constrain((int)dtcCount, 0, 255); o[5] = (uint8_t)codeState;
     mP16(o, 6, em >= 0 ? em : 65535); mP16(o, 8, shiftRpm); o[10] = (uint8_t)constrain(tankL, 0, 255); o[11] = (uint8_t)constrain(fuelCal, 0, 255); o[12] = (uint8_t)constrain(bright, 0, 255); o[13] = 0;     // v1.5.0: the theme byte stays for the app, always 0 (black-blue)
     o[14] = (uint8_t)((thai ? 1 : 0) | (warnOn ? 2 : 0) | (parkOn ? 4 : 0) | (colorful ? 8 : 0) | (invScreen ? 16 : 0) | (flipScr ? 32 : 0) | (unitL100 ? 64 : 0) | (appBleOn ? 128 : 0));
-    { const int m = dashSel(); o[15] = (uint8_t)(m <= 2 ? m : 0); }      // (the app knows 0 speed, 1 CRP volts / trip km, 2 AFR; any other reading is sent as speed)
+    o[15] = (uint8_t)dashSel();                                      // 0 speed, 1 CRP volts / trip km, 2 AFR
     for (int i = 0; i < 6; i++) o[16 + i] = slots[i];
     mP32(o, 22, monRaw); uint8_t kn = klIdN > 10 ? 10 : klIdN; o[26] = kn; memset(o + 27, 0, 10); memcpy(o + 27, klId, kn); m = 37;
     mfbStr(o, m, FW_VERSION, 12); carName(b, sizeof b); mfbStr(o, m, b, 27); mfbStr(o, m, vinBuf, 17); mfbStr(o, m, ecuName, 23); mfbStr(o, m, calId, 19);
@@ -4472,6 +4455,11 @@ static void drawKline() {
     snprintf(b, sizeof b, "%d/%d", s + 1, (int)vc); txt(F_UM, b, 303, 141, T.dim, AL_R);
     for (int i = i0; i < L && i < i0 + 32; i++) { char h[4]; snprintf(h, sizeof h, "%02X", d[i]); int k = i - i0; txt(F_UM, h, 18 + (k % 16) * 17, k < 16 ? 157 : 173, ch && d[i] != pd[i] ? T.warn : T.text); }
     if (!L) txt(F_UM, "(empty)", 18, 157, T.dim);
+    if (gs) {                                                        // battery / injector / ignition: right of the last bytes, if they leave the room
+      char q[3][8] = {"--", "--", "--"}; if (g.battOk) snprintf(q[0], 8, "%.1f", g.batt); if (g.injOk) snprintf(q[1], 8, "%.2f", g.inj); if (g.ignOk) snprintf(q[2], 8, "%.1f", g.ign);
+      snprintf(b, sizeof b, "BATT %s  INJ %s  IGN %s", q[0], q[1], q[2]);
+      if (303 - textW(F_UM, b) > 18 + (L - 16) * 17 + 4) txt(F_UM, b, 303, 173, T.accL, AL_R);
+    }
   } else if (!up && klScanDone && klScanBn) {                        // v1.4.8: the largest table with data, raw (its layout is not known: not decoded)
     int k = 0; for (int j = 1; j < klScanBn; j++) if (klScanLen[klScanT[j]] > klScanLen[klScanT[k]]) k = j;
     int L = klScanLen[klScanT[k]]; if (L > 12) L = 12; uint8_t sb[12]; memcpy(sb, klScanB[k], 12);
