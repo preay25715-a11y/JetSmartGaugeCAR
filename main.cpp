@@ -11,6 +11,8 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.11: Honda bikes: the automatic search (OBD-II mode) also asks for a Honda K-line ECU, once a sweep, when no CAN frame flies and no OBD-II start was answered; found = the Honda mode for this run (not saved), 30 s without an answer = back to the search.
+//         A Honda motorcycle picked on the VEHICLE page switches to Honda K-line (saved), a car switches it back. A saved "lmode" wins over a leftover "conn". The table scan asks the known live tables (17, 20, 67, 70, D0, D1) even after 16 silent ones. Honda K-line speed is shown unfiltered.
 // v1.5.10: SETUP: the BUS page and the VEHICLE page (brand, then model, or Auto from the VIN) are back as in v1.5.3; the CONNECT page of v1.5.4 .. v1.5.9 is gone, with its entries OBD2 K-line, OBD2 CAN bus and Honda CAN bus (all OBD-II automatic now). A saved "conn" becomes "lmode" once; the picked model is NVS "veh", its name is on the top bar; a CAN-only model (D-MAX 1.9 / MU-X 1.9) keeps the K-line wire silent.
 // v1.5.9: Honda K-line page: "Set O2" + a tap on a raw byte marks the byte of the O2 sensor (NVS o2t / o2i; "Clear O2" clears it): volts = byte x 5 / 256 (an assumption) feed the narrow band estimate, so AFR "~O2" shows on the Dash, the Data page and in the AFR log; the picked table has its own place in the polling. No pick: the K wire timing is that of v1.5.8.
 // v1.5.8: Honda K-line, table 0x17 (EXPERIMENTAL): battery, injector pulse and ignition advance are decoded too (guessed scales); K-line Data page: every live reading first, then trip / peaks; Dash: the ring centre steps speed -> trip km (K-line) / CRP volts -> AFR only (the "any reading" centre of v1.5.7 is gone), the 6 tiles stay free.
@@ -66,7 +68,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.10"
+#define FW_VERSION "v1.5.11"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -260,6 +262,8 @@ static bool psup[256]; static uint8_t want[256];     // want: 0 no, 1 background
 static volatile bool wantsDirty = false;             // the PID list of the car is known (or changed): the screen loop makes the want list again
 static uint32_t page[256];
 static const uint8_t V_LAM = 0xF2, V_SPD0 = 0xF3;      // v1.5.3: gauge-only readings next to 0xF1 (no OBD-II PIDs): the measured lambda, filtered / the speed exactly as the ECU sent it (pv[0x0D] is the calibrated, filtered one)
+static volatile bool klAuto = false;      // v1.5.11: linkMode 1 was chosen by the automatic search: this run only, "lmode" stays 0 in NVS
+static volatile bool hkFound = false, hkGone = false;     // v1.5.11: obdTask -> loop(): the search met a Honda K-line ECU / that ECU has been silent for a while
 static volatile uint8_t linkMode = 0;     // 0 = OBD-II over the CAN / K-line modules (v1.3.0), 1 = Honda K-line table protocol on the UART pins (v1.0.13), 2 = YAMAHA K-LINE, 3 = YAMAHA CAN (v1.5.1: experimental bench modes, raw bytes on the Bus page only)
 static volatile int linkState = 0;        // 0 demo, 1 searching for a bus / connecting, 2 connected
 static volatile bool mil = false;
@@ -726,6 +730,7 @@ static bool wTryK(int p) {                   // 5 = ISO 14230-4 fast start; 4 / 
 static void canWatchStop() { if (canWatching) canStop(); }
 static uint8_t sweepNo = 0, kSweep = 0;                  // 0 = the first sweep since the link was lost / asked for: the bus that worked last time goes first
 static uint32_t kTryAt = 0, kSearchAt = 0;              // v1.4.6: last K-line start of an automatic search / start of the present search (a car that linked on CAN before gets no K-line pulse while CAN frames fly; only used then)
+static void hkProbe();
 static bool elmInit() {                      // brings a bus up: the one that worked last time, then CAN (only where frames are flying), then the K-line
   linkDown(); protoNum = 0;
   bool ok = false;
@@ -752,6 +757,7 @@ static bool elmInit() {                      // brings a bus up: the one that wo
     if (!seen) canWatchStart(s250first);
     ok = wTryK(5);
     if (!ok && !kWoke && !abortWait()) { if (!seen) canWatchStart(s250first); ok = wTryK(0); }
+    if (!ok && !kWoke && !seen && !abortWait()) { canWatchStart(s250first); hkProbe(); }     // v1.5.11: a silent plug: a Honda motorcycle's own protocol, once a sweep
     canWatchStop();
     if (!kWoke) break;                                                                      // nothing woke up: report "not found", the caller waits and sweeps again
   }
@@ -892,8 +898,11 @@ static void fltStep(Flt& s, float x, uint32_t t, float tau, float lo, float hi, 
 }
 static float spdFeed(float v, uint32_t t) {                         // the ECU speed -> calibrated, smooth speed
   static Flt s;
-  if (v == 0 && s.b == 0) { s.a = s.f = 0; }                        // two zeros in a row: standing, at once
-  fltStep(s, v, t, 450, 1.5f, 4, 0.7f);
+  if (linkMode == 1) { s.a = s.b = s.f = v; s.t = t; s.on = true; }  // v1.5.11: Honda K-line: about 30 checked readings a second: shown as they come, no delay
+  else {
+    if (v == 0 && s.b == 0) { s.a = s.f = 0; }                      // two zeros in a row: standing, at once
+    fltStep(s, v, t, 450, 1.5f, 4, 0.7f);
+  }
   pv[V_SPD0] = v; page[V_SPD0] = t; psup[V_SPD0] = true;
   return s.f * spdCal / 1000.0f;
 }
@@ -1220,10 +1229,12 @@ static void klO2Feed(uint8_t t, const uint8_t* d, int n) {           // every ta
   if (linkState == 2) { putVal(0x14, v, now); psup[0x14] = true; }
 }
 static void klO2Age() { if (!demoMode && psup[0x14] && !klO2Fresh()) psup[0x14] = false; }      // nothing valid for 2 s, or the pick was cleared: not available
+static volatile uint32_t klSeenAt = 0;                               // v1.5.11: the last table answer (any table)
 static int klTable(uint8_t t, uint8_t* out, int cap, uint32_t tmo = 350) {   // the data bytes of one table (after "71 tt"); -1 = no answer
   uint8_t d[2] = {0x71, t}, r[44];
   int n = klSend(0x72, d, 2, r, tmo);
   if (n < 5 || r[2] != 0x71 || r[3] != t) { klO2Feed(t, r, -1); return -1; }
+  klSeenAt = millis();
   int m = n - 5; klO2Feed(t, r + 4, m); if (m > cap) m = cap;
   memcpy(out, r + 4, m); return m;
 }
@@ -1450,12 +1461,25 @@ static void klScan() {                                               // v1.4.8: 
   uint8_t pc = klVwCnt, ps = pc ? klVwT[klVwSel % pc] : 0; klVwCnt = 0; klVwPS = 0xFF;   // v1.4.9: the viewer list is built again (the table on screen stays selected)
   for (int i = 0; i < 256; i++) klScanLen[i] = -2;
   klScanLen[0x11] = 0;
+  static const uint8_t KT[] = {0x17, 0x20, 0x67, 0x70, 0xD0, 0xD1}; unsigned kx = 0;      // v1.5.11: the tables seen with live data on real bikes: asked even when the scan is cut short
   for (int t = 1; t < 256; t++) {
     if (t == 0x11) continue;
     if (klAbort()) { ab = true; break; }
+    if (klScanInc) {                                                 // cut: only what is left of that list
+      while (kx < sizeof KT && klScanLen[KT[kx]] != -2) kx++;
+      if (kx >= sizeof KT) break;
+      t = KT[kx];
+    }
     klScanCur = (int16_t)t;
     int n = klTable((uint8_t)t, o, sizeof o, 120); klScanLen[t] = (int8_t)n;
-    if (n < 0) { if (++silent >= 16) { klScanInc = true; break; } continue; }    // 16 silent in a row: asleep, or the range is not served
+    if (n < 0) {
+      if (klScanInc || ++silent < 16) continue;
+      klScanInc = true;                                              // 16 silent in a row: asleep, or the range is not served
+      if (t >= KT[sizeof KT - 1]) break;                             // (the whole list was asked already)
+      uint8_t p = 0x72, r[44];
+      if (!klAbort() && !klSend(0xFE, &p, 1, r) && !klAbort()) { klWake(); if (!klSend(0xFE, &p, 1, r)) break; }      // v1.5.11: still awake? else woken once more; no answer at all: the end
+      continue;
+    }
     silent = 0;
     if (n > 0) {
       klScanCnt = klScanCnt + 1; int k = klScanBn;
@@ -1488,6 +1512,21 @@ static bool klConnect() {                                            // wake, pi
   if (e0 && !klAbort() && (!klScanHad || millis() - klScanAt >= 60000)) klScan();   // v1.4.8: awake but no data in 0x11: which tables have data?
   return false;
 }
+// v1.5.11: the automatic search (elmInit, OBD-II mode): one wake pulse, ping, ECU id and live table with the timing of klConnect(). Nothing else is sent; the Honda mode itself is switched on by loop() (hkStep).
+static bool hkCar() { return vehModel >= 0 && !(MODELS[vehModel].flags & VF_M); }      // the owner picked a car (a CAN-only one too): never a Honda motorcycle's pulse on its plug
+static bool yAppWire();
+static bool hkStop() { return abortWait() || canPinSel || hkCar() || kWake() || yAppWire() || Serial.available() > 0; }      // (kWake: a CAN frame flies: the car woke up)
+static void hkProbe() {
+  if (hkStop()) return;
+  uint8_t r[44], p = 0x72, o[24]; int n = -1;
+  klWake(70, 130, 10400, hkStop);
+  if (!hkStop() && klSend(0xFE, &p, 1, r) && !hkStop()) {
+    klTable(0x00, o, sizeof o);
+    for (int t = 0; t < 3 && n < 0 && !hkStop(); t++) { if (t) vTaskDelay(40); n = klTable(0x11, o, sizeof o); }
+  }
+  klClose(); kWake();                                                // (a CAN frame meanwhile: the sweep goes on with the CAN bus at once)
+  if (n == 0 || n >= 14) hkFound = true;                             // the live table, or an empty one (klRun() then looks at the others, table 0x17 first of all)
+}
 static void hexBytes(char* d, size_t cap, const uint8_t* b, int n) { size_t k = 0; d[0] = 0; for (int i = 0; i < n && k + 3 < cap; i++) k += snprintf(d + k, cap - k, i ? " %02X" : "%02X", b[i]); }
 static void klLinkInit(const uint8_t* pids, unsigned np) {          // a live link starts: only these readings exist
   memset(psup, 0, sizeof psup);
@@ -1512,10 +1551,12 @@ static void klRun() {                                                // obdTask:
   linkDown(); reconnectReq = false; klSt = 0; linkState = 1;
   bool linked = false; int misses = 0; uint16_t rn = 0; uint32_t tRate = millis();
   bool vw = false, vUp = false, vHad = false; int vi = 0, vMiss = 0; uint16_t vRn = 0; klVwOn = false;   // v1.4.9: the raw table viewer (table 0x11 empty, the scan found data)
+  klSeenAt = millis();
   bool t17 = false; int tMiss = 0; uint32_t tN = 0, t11At = 0;       // EXPERIMENTAL: live from table 0x17 / misses in a row / reads done / the last look at table 0x11
   while (linkMode == 1 && !reconnectReq) {
     mfbPoll(); klO2Age();
     uint32_t now = millis();
+    if (mfbActive() || demoMode) klSeenAt = now;                     // (nobody asks the ECU meanwhile)
     if (t17 && (mfbActive() || demoMode)) { t17 = false; klRate = 0; if (klSt == 4) { klSt = 3; linkState = 1; } }   // the app / DEMO: out of the table 0x17 state (klSt 2: the app just read a live table 0x11 through us)
     if (mfbActive()) {                                               // the Jet Honda APP has the line: answer it, keep off the K wire, count what it reads
       linked = false; vw = false; vUp = false; klVwOn = false; klVwRate = 0;
@@ -1585,6 +1626,7 @@ static void klRun() {                                                // obdTask:
         }
         if (klE0 && klScanDone && klVwCnt && !klAbort()) { vw = true; klVwOn = true; vi = 0; vMiss = 0; vHad = false; vRn = 0; klVwRate = 0; tRate = millis(); linkState = 1; klSt = 3; klRate = 0; continue; }   // v1.4.9: awake, 0x11 empty, data elsewhere: the viewer instead of a new wake
         if (!klAbort()) { linkState = 1; klSt = 3; klRate = 0; }
+        if (klAuto && !klAbort() && millis() - klSeenAt >= 30000) hkGone = true;      // v1.5.11: found by the search and silent for 30 s: loop() goes back to the search (it may be a car now)
         for (int i = 0; i < 240 && !klAbort(); i++) vTaskDelay(5);   // the next wake in about a second, but the app is served meanwhile
         continue;
       }
@@ -2752,7 +2794,7 @@ static void loadPrefs() {
   invScreen = prefs.getBool("inv", false);
 #endif
   uint8_t lm = prefs.getUChar("lmode", 0); const bool oldConn = prefs.isKey("conn");
-  if (oldConn) { static const uint8_t LM[7] = {0, 1, 0, 2, 3, 0, 0}; const uint8_t c = prefs.getUChar("conn", 0); lm = c < 7 ? LM[c] : 0; }      // the CONNECT page of v1.5.4 .. v1.5.9: AUTO, Honda K-line, Honda CAN, YAMAHA K-line, YAMAHA CAN, OBD2 K-line, OBD2 CAN
+  if (oldConn && !prefs.isKey("lmode")) { static const uint8_t LM[7] = {0, 1, 0, 2, 3, 0, 0}; const uint8_t c = prefs.getUChar("conn", 0); lm = c < 7 ? LM[c] : 0; }      // the CONNECT page of v1.5.4 .. v1.5.9: AUTO, Honda K-line, Honda CAN, YAMAHA K-line, YAMAHA CAN, OBD2 K-line, OBD2 CAN. v1.5.11: a saved "lmode" wins (those versions wrote both), "conn" just goes
   linkMode = lm <= 3 ? lm : 0; canPinSel = prefs.getUChar("canpin", 0) == 1 ? 1 : 0;     // v1.5.1: 2 / 3 = the YAMAHA K-LINE / CAN modes
   if (linkMode == 2) canPinSel = 0;                          // (the K-line board sits on the CN1 pins)
   vehModel = prefs.getInt("veh", -1);
@@ -2797,7 +2839,7 @@ static void savePrefs() {
   svBool("unitl", unitL100);
   svBool("flip", flipScr); svBool("abike", autoBike); svInt("amodel", autoModel);
   svInt("nvmap", nvmap); svBytes("vmap", vmap, sizeof vmap);
-  svUChar("lmode", linkMode); svUChar("canpin", canPinSel);
+  svUChar("lmode", klAuto ? 0 : linkMode); svUChar("canpin", canPinSel);
   if (fuelSel || prefs.isKey("fuel")) svUChar("fuel", fuelSel);                 // (petrol from the start: no key at all, the store stays as it was)
   const uint16_t o2 = klO2; if (o2 || prefs.isKey("o2t")) { svUChar("o2t", (uint8_t)(o2 >> 8)); svUChar("o2i", (uint8_t)o2); }      // (no key at all until the O2 byte is picked)
   svBytes("pkall", &pkA, sizeof pkA);
@@ -4248,10 +4290,16 @@ static void vinApply() {                               // a VIN came in: motorcy
   logVehicleChanged(false);                            // v1.5.2: the log is cleared only when this is really another vehicle
   if (learned) savePrefs();
 }
+static void linkModeSet(uint8_t m, bool keep = true);
 static void applyVehicle(int idx) {                 // idx = -1: automatic (from the VIN)
-  vehModel = idx; autoModel = -1; vinNew = vinBuf[0] != 0;     // the VIN is looked at again (remembers a bike model / goes back to automatic)
+  vehModel = idx; autoModel = -1; slotsCustom = false;
+  if (idx >= 0) {                                             // v1.5.11: a Honda motorcycle: Honda K-line, as with the chip on the BUS page; a car: back to OBD-II if that mode is on (the YAMAHA modes stay)
+    const bool obdBike = linkMode == 0 && linkState == 2 && !demoMode && vinBuf[0] && vinBrand == 6;      // (this bike is linked over OBD-II right now, its VIN says Honda motorcycle: that link stays)
+    if (hkCar()) { if (linkMode == 1) linkModeSet(0); } else if (!obdBike) linkModeSet(1);
+  }
+  vinNew = vinBuf[0] != 0;     // the VIN is looked at again (remembers a bike model / goes back to automatic)
   if (idx >= 0) { tankL = MODELS[idx].tank; shiftRpm = max(3000, MODELS[idx].redline * 100 - 300); }
-  carBuf[0] = 0; slotsCustom = false; autoSlots(); logVehicleChanged(idx < 0);
+  carBuf[0] = 0; autoSlots(); logVehicleChanged(idx < 0);
   if (canOnlyCar() && linkMode == 0 && protoNum < 6) reconnectReq = true;     // linked over the K-line, or in the middle of a search that may try it, when the CAN-only car was picked: search again, on CAN
   savePrefs(); nav(PG_SETUP);
 }
@@ -4442,9 +4490,10 @@ static void tapCrpCalib(int x, int y, bool first) {
 }
 
 // ---------- bus page (v1.3.0) ----------
-static void linkModeSet(uint8_t m) {                                 // OBD-II over the CAN / K-line modules <-> Honda K-line table protocol (the K-line modules sit on the CN1 pins: the CAN pin choice goes back to its own pads)
+static void linkModeSet(uint8_t m, bool keep) {                      // OBD-II over the CAN / K-line modules <-> Honda K-line table protocol (the K-line modules sit on the CN1 pins: the CAN pin choice goes back to its own pads)
   if (m > 3) m = 0;
   klO2Pick = false;                                                 // v1.5.9: leaving the K-line page by a connection chip ends the O2 pick mode too
+  klAuto = !keep && m == 1;                                        // v1.5.11: keep = false: the search switches, for this run only
   if (m == linkMode) return;
   if (m == 1 || m == 2) canPinSel = 0;                             // v1.5.1: YAMAHA K-LINE uses the same K-line board on the CN1 pins; YAMAHA CAN keeps the owner's CAN pin choice
   if (dashMain == 1 && (m == 1 || linkMode == 1)) dashMain = 0;    // 1 means the trip in the K-line mode, CRP volts in the others
@@ -4456,7 +4505,13 @@ static void linkModeSet(uint8_t m) {                                 // OBD-II o
   autoSlots();
   linkState = 1; reconnectReq = true;
   logVehicleChanged(true);                                         // v1.5.2: the log stays until the other link has found its vehicle
-  savePrefs(); updateWants(); redraw = true;
+  if (keep) savePrefs();
+  updateWants(); redraw = true;
+}
+static void hkStep() {                                              // v1.5.11, loop(): the search found a Honda K-line ECU -> the Honda mode; it has gone -> the search again
+  static int tk = 0, sh = 0;                                       // the bike's own tank / shift light meanwhile (going back resets them to a car's)
+  if (hkFound) { hkFound = false; if (linkMode == 0 && linkState != 2 && !demoMode && !canPinSel && !hkCar()) { linkModeSet(1, false); if (tk && vehModel < 0) { tankL = tk; shiftRpm = sh; } } }
+  if (hkGone) { hkGone = false; if (linkMode == 1 && klAuto && linkState != 2 && !demoMode) { tk = tankL; sh = shiftRpm; linkModeSet(0, false); } }
 }
 static const uint16_t KL_CYAN = 0x07FF;                              // the picked O2 byte
 static const int O2C_X = 84, O2C_W = 62;                             // the "Set O2" chip in the ECU ID row
@@ -5713,6 +5768,7 @@ void loop() {
   pollTouch(now);
 
   if (vinNew) { vinNew = false; vinApply(); }
+  hkStep();
   updLoop(now);
 
   static uint32_t tSim = 0, tUI = 0, tGraph = 0; static int lastLs = -1;
