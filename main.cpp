@@ -11,6 +11,7 @@
 // v1.3.6: the Jet Honda APP button is always on the top bar (dim = no app on the USB port, accent = linked, the icon turns while the app asks); a tap opens the new APP page: status, USB speed, last command, commands received, how to connect (USB only).
 // v1.4.0: the Jet Honda APP link is Bluetooth LE again: the gauge is the Nordic UART server "Jet Smart Gauge" (MFB-LINK frames, no pairing code; the USB port still answers the same frames). The APP page shows the Bluetooth status and has the BT on/off chip (saved).
 // v1.4.1: the Grid (Data, Main) shows every value the signal gives, 16 tiles a page with a page chip (tap = next page). CAN: the usual set, then every other reading the car lists (the metric list, then 27 more OBD-II readings: trims B2, EGR, purge, absolute load, cat B1S2, torque ...). K-line (Honda): the ECU readings and the trip / peak tiles, then boost / vacuum, fuel rate, fuel used, economy and more peaks worked out on the gauge. The page on screen is read at screen rate, the next page in the background.
+// v1.5.12: SETUP: the Screen row (Normal / Flipped: the picture and the touch turned 180 degrees, for a gauge fitted upside down) is back as in v1.5.3: 5 rows of 28 px (Language, Shift, Colors, Screen, SPD CAL); saved as before (NVS "flip", default Normal). Nothing else changed.
 // v1.5.11: Honda bikes: the automatic search (OBD-II mode) also asks for a Honda K-line ECU, once a sweep, when no CAN frame flies and no OBD-II start was answered; found = the Honda mode for this run (not saved), 30 s without an answer = back to the search.
 //         A Honda motorcycle picked on the VEHICLE page switches to Honda K-line (saved), a car switches it back. A saved "lmode" wins over a leftover "conn". The table scan asks the known live tables (17, 20, 67, 70, D0, D1) even after 16 silent ones. Honda K-line speed is shown unfiltered.
 // v1.5.10: SETUP: the BUS page and the VEHICLE page (brand, then model, or Auto from the VIN) are back as in v1.5.3; the CONNECT page of v1.5.4 .. v1.5.9 is gone, with its entries OBD2 K-line, OBD2 CAN bus and Honda CAN bus (all OBD-II automatic now). A saved "conn" becomes "lmode" once; the picked model is NVS "veh", its name is on the top bar; a CAN-only model (D-MAX 1.9 / MU-X 1.9) keeps the K-line wire silent.
@@ -68,7 +69,7 @@
 #include <string>
 #include "ui_assets.h"
 
-#define FW_VERSION "v1.5.11"
+#define FW_VERSION "v1.5.12"
 
 TFT_eSPI tft;
 SPIClass tsSPI(VSPI);
@@ -173,7 +174,7 @@ static int vehModel = -1;                        // chosen model (index into MOD
 // ---- v1.0.4: screen flip, motorcycle auto detection ----
 static int autoModel = -1;                       // bike model taught by an earlier pick for this VIN code (-1 = none)
 static bool autoBike = false;                    // the VIN says this is a motorcycle (saved, so the scale is right before the car answers)
-static bool flipScr = false;                     // screen turned 180 degrees (gauge fitted upside down); v1.5.4: no control any more, the saved value is still applied at boot (initPanel) and to the touch
+static bool flipScr = false;                     // screen turned 180 degrees (gauge fitted upside down): the Screen row on SETUP; applied by applyFlip(), at boot (initPanel) and to the touch
 struct VMap { char c[6]; uint8_t m; };            // VIN characters 4-8 (model / type code) -> model the owner picked for them
 static VMap vmap[8]; static int nvmap = 0, vmapNext = 0;
 static volatile bool vinNew = false;             // a VIN was read: loop() applies it
@@ -2856,6 +2857,7 @@ static void applyInvert() { tft.invertDisplay(invScreen); }
 enum Page { PG_SPLASH, PG_DASH, PG_DATA, PG_ALL, PG_GRAPH, PG_TRIP, PG_PEAKS, PG_CODES, PG_STATUS, PG_FREEZE, PG_ECU, PG_SETUP, PG_SETUP2, PG_BUS, PG_VEH, PG_PARK, PG_LOG, PG_UPD, PG_CRP, PG_CRPCAL, PG_LISTEN, PG_APP };
 static Page scr = PG_SPLASH;
 static bool redraw = true;
+static void applyFlip() { tft.setRotation(flipScr ? 3 : 1); invalidatePanel(); redraw = true; }      // the picture is turned 180 degrees; every band is sent again
 static int gsel = 0, gmode = 0;                           // graph set (0 rpm, 1 temps, 2 afr, 3 batt) and time base (0 = 60 s, 1 = 15 min)
 static bool allMode = false;
 
@@ -4228,7 +4230,7 @@ static void tapCodes(int x, int y, bool first) {
 }
 
 // ---------- setup ----------
-static const int SU_Y0 = 32, SU_H = 35, SU_N = 4;           // v1.5.4: 4 rows (no Screen row) fill 32..172 (the chips start at 177)
+static const int SU_Y0 = 32, SU_H = 28, SU_N = 5;           // v1.5.12: the 5 rows of v1.5.3 (Screen is back) fill 32..172 (the chips start at 177)
 static void rowLabel(int y, int h, StrId mainL, StrId sub, bool hasSub) {
   hl(9, y + h - 1, 302, T.sep);
   int o = (h - 28) / 2;                                              // rows taller than 28 px keep their text centred
@@ -4245,7 +4247,8 @@ static void setupRow(int i) {
     case 0: rowLabel(y, SU_H, S_LANG, S_COUNT, false); chipS("EN", 164, y + 4, 70, SU_H - 9, !thai); chipId(S_THAI, 238, y + 4, 73, SU_H - 9, thai); break;
     case 1: rowLabel(y, SU_H, S_SHIFT, S_SHIFTD, true); fmtThou(b, sizeof b, shiftRpm); stepBtns(y, SU_H, b, ""); break;
     case 2: rowLabel(y, SU_H, S_COLORS, S_COLTIP, true); chipId(S_STD, 164, y + 4, 70, SU_H - 9, !invScreen); chipId(S_INV, 238, y + 4, 73, SU_H - 9, invScreen); break;
-    case 3: {                                                        // v1.5.3: speed factor to match a GPS; under it the speed the ECU sends > the speed on the gauge (ASCII in both languages)
+    case 3: rowLabel(y, SU_H, S_FLIP, S_FLIPD, true); chipId(S_NORMAL, 164, y + 4, 70, SU_H - 9, !flipScr); chipId(S_FLIPPED, 238, y + 4, 73, SU_H - 9, flipScr); break;
+    case 4: {                                                        // v1.5.3: speed factor to match a GPS; under it the speed the ECU sends > the speed on the gauge (ASCII in both languages)
       const int o = (SU_H - 28) / 2;                                  // centred as in rowLabel()
       hl(9, y + SU_H - 1, 302, T.sep); txt(F_US, "SPD CAL", 14, y + 11 + o, T.text);
       bool o1, o2; float r0 = getVal(V_SPD0, o1), v = getVal(0x0D, o2); char p[24];
@@ -4324,7 +4327,10 @@ static void tapSetup(int x, int y, bool first) {
     } else if (i == 2 && first) {
       if (hit(x, y, 164, ry, 70, rh) && invScreen) { invScreen = false; applyInvert(); savePrefs(); }
       else if (hit(x, y, 238, ry, 73, rh) && !invScreen) { invScreen = true; applyInvert(); savePrefs(); }
-    } else if (i == 3) {
+    } else if (i == 3 && first) {
+      if (hit(x, y, 164, ry, 70, rh) && flipScr) { flipScr = false; applyFlip(); savePrefs(); }
+      else if (hit(x, y, 238, ry, 73, rh) && !flipScr) { flipScr = true; applyFlip(); savePrefs(); }
+    } else if (i == 4) {
       if (hit(x, y, 164, ry, 30, rh)) { stepVal(spdCal, 900, 1100, -1, 5); saveSoon(); }
       else if (hit(x, y, 281, ry, 30, rh)) { stepVal(spdCal, 900, 1100, 1, 5); saveSoon(); }
     }
